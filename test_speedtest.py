@@ -3,6 +3,10 @@ import csv
 import pathlib
 import tempfile
 import unittest
+import contextlib
+import io
+import json
+import urllib.parse
 from unittest.mock import patch
 from email.message import Message
 from urllib.error import HTTPError
@@ -55,12 +59,67 @@ class SpeedTestTests(unittest.TestCase):
     def test_xray_json_subscription(self):
         data=s.parse_subscription(b'{"outbounds":[{"protocol":"vless","tag":"DE"},{"protocol":"freedom","tag":"direct"}]}',"xray")
         self.assertEqual(data["nodes"],["DE"])
+        self.assertEqual(data["diagnostics"],{"configuration_count":1,"outbound_count":2,"proxy_outbound_count":1})
+
+    def test_xray_json_array_of_complete_configs(self):
+        configs=[
+            {"remarks":"RU-1","outbounds":[{"protocol":"vless","tag":"proxy","settings":{"vnext":[{"address":"a.invalid","port":443,"users":[{"id":"uuid-a","encryption":"none"}]}]},"streamSettings":{"network":"raw","security":"reality","realitySettings":{"publicKey":"key-a"}}},{"protocol":"freedom","tag":"direct"}],"dns":{"servers":["1.1.1.1"]}},
+            {"remarks":"EU-2","outbounds":[{"protocol":"trojan","tag":"proxy","settings":{"servers":[{"address":"b.invalid","port":443,"password":"secret-b"}]}}]},
+        ]
+        data=s.parse_subscription(json.dumps(configs).encode(),"xray","application/json")
+        self.assertEqual(data["nodes"],["RU-1","EU-2"])
+        self.assertEqual(data["diagnostics"]["configuration_count"],2)
+        self.assertEqual(data["diagnostics"]["outbound_count"],3)
+        self.assertEqual(data["configurations"]["RU-1"]["dns"],{"servers":["1.1.1.1"]})
+
+    def test_selected_xray_config_is_loopback_only_and_fail_closed(self):
+        configs=[{"remarks":"RU-1","outbounds":[{"protocol":"vless","tag":"proxy"},{"protocol":"freedom","tag":"direct"}],"dns":{"queryStrategy":"UseIPv4"}}]
+        data=s.parse_subscription(json.dumps(configs).encode(),"xray")
+        isolated=s.isolate_xray_config(data["configurations"]["RU-1"],17890)
+        self.assertEqual(len(isolated["outbounds"]),1)
+        self.assertEqual(isolated["outbounds"][0]["protocol"],"vless")
+        self.assertEqual(isolated["inbounds"][0]["listen"],"127.0.0.1")
+        self.assertEqual(isolated["routing"]["rules"][0]["outboundTag"],"fc-selected")
+        self.assertEqual(isolated["dns"],{"queryStrategy":"UseIPv4"})
+        with self.assertRaisesRegex(ValueError,"отсутствует proxy outbound"):
+            s.isolate_xray_config({"outbounds":[{"protocol":"freedom","tag":"direct"}]},17890)
+
+    def test_plain_share_uri_list(self):
+        body=b"vless://11111111-2222-3333-4444-555555555555@a.invalid:443?security=reality&type=raw#RU-1\ntrojan://password@b.invalid:443?security=tls#EU-2\n"
+        data=s.parse_subscription(body,"xray","text/plain")
+        self.assertEqual(data["format"],"xray-share-uri-list")
+        self.assertEqual(data["nodes"],["RU-1","EU-2"])
+
+    def test_vless_reality_raw_transport_and_encryption_options(self):
+        uri="vless://11111111-2222-3333-4444-555555555555@host.invalid:443?security=reality&sni=cover.invalid&fp=chrome&pbk=public&sid=01&type=raw&headerType=http&host=front.invalid&path=%2Fraw&flow=xtls-rprx-vision&encryption=none&packetEncoding=xudp#RAW"
+        outbound=s.xray_share_uri(uri)
+        self.assertEqual(outbound["settings"]["vnext"][0]["users"][0]["flow"],"xtls-rprx-vision")
+        self.assertEqual(outbound["settings"]["vnext"][0]["users"][0]["packetEncoding"],"xudp")
+        self.assertEqual(outbound["streamSettings"]["network"],"raw")
+        self.assertEqual(outbound["streamSettings"]["rawSettings"]["header"]["request"]["path"],["/raw"])
+        self.assertEqual(outbound["streamSettings"]["realitySettings"]["publicKey"],"public")
+
+    def test_vless_reality_xhttp_preserves_extra_transport_settings(self):
+        extra=urllib.parse.quote(json.dumps({"xPaddingBytes":"100-200","xmux":{"maxConcurrency":"4-8"}}),safe="")
+        uri=f"vless://11111111-2222-3333-4444-555555555555@host.invalid:443?security=reality&sni=cover.invalid&pbk=public&sid=01&type=xhttp&mode=packet-up&path=%2Fapi&host=front.invalid&extra={extra}#XHTTP"
+        outbound=s.xray_share_uri(uri)
+        xhttp=outbound["streamSettings"]["xhttpSettings"]
+        self.assertEqual(xhttp["path"],"/api")
+        self.assertEqual(xhttp["mode"],"packet-up")
+        self.assertEqual(xhttp["extra"]["xPaddingBytes"],"100-200")
+        self.assertEqual(xhttp["extra"]["xmux"]["maxConcurrency"],"4-8")
+
+    def test_invalid_xhttp_extra_is_reported_without_echoing_uri(self):
+        uri="vless://11111111-2222-3333-4444-555555555555@host.invalid:443?security=reality&type=xhttp&extra=%7Bbroken#node"
+        with self.assertRaisesRegex(ValueError,"некорректный JSON параметра extra") as caught:
+            s.xray_share_uri(uri)
+        self.assertNotIn("11111111",str(caught.exception))
 
     def test_xray_base64_subscription(self):
         body=__import__("base64").b64encode(b"vless://11111111-2222-3333-4444-555555555555@example.org:443?security=reality&sni=example.com&pbk=key&sid=abc&type=tcp#FastConnect%20DE")
         data=s.parse_subscription(body,"xray")
         self.assertEqual(data["nodes"],["FastConnect DE"])
-        self.assertEqual(data["config"]["outbounds"][0]["streamSettings"]["security"],"reality")
+        self.assertEqual(data["configurations"]["FastConnect DE"]["outbounds"][0]["streamSettings"]["security"],"reality")
 
     def test_subscription_request_sends_stable_hwid_headers(self):
         response=unittest.mock.MagicMock()
@@ -74,6 +133,38 @@ class SpeedTestTests(unittest.TestCase):
         self.assertIn(("X-hwid","fc-0123456789ABCDEFGHIJKLMN"),headers)
         self.assertTrue(any(name.lower()=="x-device-os" and value=="Linux" for name,value in headers))
 
+    def test_mihomo_uses_legacy_ssclash_user_agent(self):
+        response=unittest.mock.MagicMock(); response.__enter__.return_value=response
+        response.read.return_value=b"proxies: []\n"; response.headers=Message(); response.status=200
+        with patch.object(s.OPENER,"open",return_value=response) as opened:
+            s.fetch_subscription("https://example.invalid/sub","mihomo","fc-0123456789ABCDEFGHIJKLMN")
+        self.assertTrue(any(k.lower()=="user-agent" and v=="SSClash" for k,v in opened.call_args.args[0].header_items()))
+
+    def test_parse_diagnostic_reports_format_counts_without_payload(self):
+        raw=json.dumps([{"remarks":"visible-node","outbounds":[{"protocol":"vless","tag":"proxy","settings":{"uuid":"do-not-show"}}]}]).encode()
+        info=s.response_diagnostics(raw,"xray","application/json")
+        line=s.diagnostic_line({"http_status":200,"content_type":"application/json","size_bytes":len(raw)},info)
+        self.assertIn("HTTP 200",line); self.assertIn("root=array",line); self.assertIn("configs=1",line); self.assertIn("outbounds=1",line)
+        self.assertNotIn("visible-node",line); self.assertNotIn("do-not-show",line)
+
+    def test_load_nodes_prints_safe_response_diagnostic(self):
+        raw=json.dumps([{"remarks":"FastConnect RU","outbounds":[{"protocol":"vless","tag":"proxy","settings":{"id":"not-for-output"}}]}]).encode()
+        meta={"http_status":200,"content_type":"application/json","size_bytes":len(raw),"headers":{}}
+        output=io.StringIO()
+        with patch.object(s,"fetch_subscription",return_value=(raw,meta)), contextlib.redirect_stdout(output):
+            data,_=s.load_nodes("xray",url="https://hidden.invalid/secret")
+        line=output.getvalue()
+        self.assertIn("HTTP 200",line); self.assertIn("Content-Type=application/json",line); self.assertIn("root=array",line)
+        self.assertNotIn("hidden.invalid",line); self.assertNotIn("not-for-output",line)
+        self.assertEqual(data["nodes"],["FastConnect RU"])
+
+    def test_parse_failure_includes_reason_without_body_secrets(self):
+        secret="11111111-2222-3333-4444-555555555555"
+        raw=("{\"private\":\""+secret+"\", broken").encode()
+        with self.assertRaises(ValueError) as caught: s.parse_subscription(raw,"xray","application/json")
+        self.assertIn("JSON syntax error",str(caught.exception))
+        self.assertNotIn(secret,str(caught.exception))
+
     def test_device_limit_error_does_not_echo_subscription_url(self):
         headers=Message(); headers["x-hwid-max-devices-reached"]="true"
         error=HTTPError("https://secret.invalid/user-secret","404","not found",headers,None)
@@ -85,6 +176,10 @@ class SpeedTestTests(unittest.TestCase):
     def test_mihomo_subscription_yaml(self):
         data=s.parse_subscription(b"proxies:\n  - name: node-1\n    type: vless\n    server: example.org\n    port: 443\n  - name: choose\n    type: url-test\n    proxies: [node-1]\n","mihomo")
         self.assertEqual([x["name"] for x in data],["node-1"])
+
+    def test_invalid_mihomo_yaml_reports_location(self):
+        with self.assertRaisesRegex(ValueError,"ошибка YAML \\(строка"):
+            s.parse_subscription(b"proxies:\n - bad: [unterminated\n","mihomo","application/yaml")
 
     def test_menu_can_select_mihomo(self):
         a=argparse.Namespace(**s.DEFAULTS,output=None,proxy_port=17890,api_port=19090,no_baseline=False,mihomo=None)

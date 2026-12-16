@@ -65,7 +65,7 @@ def fetch_subscription(url, core="mihomo", hwid=None, user_agent=None):
     if urllib.parse.urlsplit(url).scheme not in ("https","http"):
         raise ValueError("Требуется ссылка подписки HTTP(S)")
     # UA is deliberately stable and recognizable by Subscription Response Rules.
-    ua = user_agent or ("v2rayN/7.10.5" if core == "xray" else "ClashMeta/1.18.0")
+    ua = user_agent or ("v2rayN/7.10.5" if core == "xray" else "SSClash")
     headers={"User-Agent":ua,"x-hwid":hwid or device_hwid(),"x-device-os":"Linux",
              "x-ver-os":platform.release()[:64],"x-device-model":("FastConnect Speedtest " + HOST)[:128],
              "Accept-Encoding":"identity"}
@@ -74,8 +74,14 @@ def fetch_subscription(url, core="mihomo", hwid=None, user_agent=None):
         with OPENER.open(req,timeout=30) as r:
             raw=r.read(16*1024*1024+1)
             response_headers={k.lower():v for k,v in r.headers.items()}
+            status=getattr(r,"status",None)
+            if not isinstance(status,int): status=r.getcode()
     except urllib.error.HTTPError as e:
         flags={k.lower():v for k,v in e.headers.items()} if e.headers else {}
+        body=e.read(16*1024*1024+1)
+        ctype=flags.get("content-type","unknown")
+        failure_meta={"http_status":e.code,"content_type":ctype,"size_bytes":len(body)}
+        print(diagnostic_line(failure_meta,response_diagnostics(body,core,ctype)))
         e.close()
         if flags.get("x-hwid-max-devices-reached")=="true" or flags.get("x-hwid-limit")=="true":
             raise ValueError("Remnawave сообщил: достигнут лимит HWID устройств") from None
@@ -83,12 +89,15 @@ def fetch_subscription(url, core="mihomo", hwid=None, user_agent=None):
             raise ValueError("Remnawave не принял HWID для этой подписки; проверьте лимит устройств") from None
         raise ValueError(f"Ошибка выдачи подписки: HTTP {e.code}") from None
     if len(raw)>16*1024*1024:
+        too_large=raw[:16*1024*1024]
+        meta={"http_status":status,"content_type":response_headers.get("content-type","unknown"),"size_bytes":f">{len(too_large)}"}
+        print(diagnostic_line(meta,response_diagnostics(too_large,core,meta["content_type"])))
         raise ValueError("Слишком большая подписка")
     if response_headers.get("x-hwid-max-devices-reached")=="true" or response_headers.get("x-hwid-limit")=="true":
         raise ValueError("Remnawave сообщил: достигнут лимит HWID устройств")
     if response_headers.get("x-hwid-not-supported")=="true":
         raise ValueError("Remnawave сообщил, что HWID не поддержан или не принят")
-    return raw, response_headers
+    return raw, {"headers":response_headers,"http_status":status,"content_type":response_headers.get("content-type","unknown"),"size_bytes":len(raw)}
 
 def xray_share_uri(line):
     """Convert common Xray share-link schemes to one Xray outbound."""
@@ -102,12 +111,12 @@ def xray_share_uri(line):
         host=obj.get("add"); port=int(obj.get("port",0)); uid=obj.get("id")
         if not host or not port or not uid: raise ValueError("неполная vmess ссылка")
         protocol="vmess"; user={"id":uid,"alterId":int(obj.get("aid",0)),"security":obj.get("scy","auto")}
-        network=obj.get("net","tcp"); security="tls" if obj.get("tls") else "none"
+        network=obj.get("net","raw"); security="tls" if obj.get("tls") else "none"
         q={k:[v] for k,v in {"type":obj.get("type","none"),"host":obj.get("host",""),"path":obj.get("path",""),"sni":obj.get("sni",host),"alpn":obj.get("alpn","")}.items()}
     else:
         if scheme not in ("vless","trojan","ss"): raise ValueError("неподдерживаемая схема")
         if not u.hostname or not u.port: raise ValueError("не указан сервер или порт")
-        host=u.hostname; port=u.port; network=q.get("type",["tcp"])[0]; security=q.get("security",["tls" if scheme=="trojan" else "none"])[0]
+        host=u.hostname; port=u.port; network=q.get("type",["raw"])[0]; security=q.get("security",["tls" if scheme=="trojan" else "none"])[0]
         if scheme=="ss":
             raw_user=urllib.parse.unquote(u.username or "")
             if not u.password:
@@ -119,12 +128,16 @@ def xray_share_uri(line):
         elif scheme=="vless":
             protocol="vless"; user={"id":urllib.parse.unquote(u.username or ""),"encryption":q.get("encryption",["none"])[0]}
             if q.get("flow"): user["flow"]=q["flow"][0]
+            if q.get("packetEncoding"): user["packetEncoding"]=q["packetEncoding"][0]
         else:
             protocol="trojan"; user={"password":urllib.parse.unquote(u.username or "")}
     outbound={"tag":tag,"protocol":protocol,"settings":{"servers":[{"address":host,"port":port,**user}]} if protocol in ("trojan","shadowsocks") else {"vnext":[{"address":host,"port":port,"users":[user]}]}}
+    # Xray accepts both `network` and the newer `method` spelling. Keep
+    # `network` for compatibility with the generator's deployed JSON schema.
+    network={"tcp":"raw","splithttp":"xhttp"}.get(network,network)
     stream={"network":network,"security":security}
     if security=="tls":
-        tls={"serverName":q.get("sni",[host])[0],"allowInsecure":False}
+        tls={"serverName":q.get("sni",[host])[0],"allowInsecure":q.get("allowInsecure",q.get("insecure",["false"]))[0].lower() in ("1","true","yes")}
         if q.get("fp"): tls["fingerprint"]=q["fp"][0]
         if q.get("alpn"): tls["alpn"]=q["alpn"][0].split(",")
         stream["tlsSettings"]=tls
@@ -135,46 +148,203 @@ def xray_share_uri(line):
     elif network=="grpc": stream["grpcSettings"]={"serviceName":q.get("serviceName",[path.lstrip("/")])[0],"multiMode":q.get("mode",["gun"])[0]=="multi"}
     elif network in ("xhttp","splithttp"): stream["xhttpSettings"]={"path":path,"host":server,"mode":q.get("mode",["auto"])[0]}
     elif network=="httpupgrade": stream["httpupgradeSettings"]={"path":path,"host":server or host}
-    elif network=="tcp" and q.get("headerType")==["http"]: stream["tcpSettings"]={"header":{"type":"http","request":{"path":[path or "/"],"headers":{"Host":[server or host]}}}}
+    elif network=="raw":
+        raw_settings={"header":{"type":"none"}}
+        if q.get("headerType")==["http"]:
+            raw_settings={"header":{"type":"http","request":{"path":[path or "/"],"headers":{"Host":[server or host]}}}}
+        stream["rawSettings"]=raw_settings
+    if protocol=="vless" and q.get("decryption"):
+        outbound["settings"]["decryption"]=q["decryption"][0]
+    if network=="xhttp" and q.get("extra"):
+        try:
+            extra=json.loads(q["extra"][0])
+        except (json.JSONDecodeError,TypeError) as e:
+            raise ValueError("некорректный JSON параметра extra для XHTTP") from None
+        if not isinstance(extra,dict): raise ValueError("параметр extra для XHTTP должен быть JSON-объектом")
+        stream["xhttpSettings"]["extra"]=extra
     outbound["streamSettings"]=stream
     return outbound
 
-def parse_subscription(raw, core):
-    """Decode the native Remnawave format requested through UA/SRH."""
-    import yaml
+URI_SCHEMES=("vless","vmess","trojan","ss")
+DIRECT_PROTOCOLS={"freedom","blackhole","dns","loopback"}
+
+def proxy_outbounds(config):
+    outbounds=config.get("outbounds") if isinstance(config,dict) else None
+    if not isinstance(outbounds,list): return []
+    usable=[o for o in outbounds if isinstance(o,dict) and isinstance(o.get("protocol"),str) and o["protocol"].lower() not in DIRECT_PROTOCOLS]
+    preferred=[o for o in usable if o.get("tag")=="proxy"]
+    return preferred[:1] or usable[:1]
+
+def _decoded_uri_lines(text):
+    lines=[line.strip() for line in text.splitlines() if line.strip()]
+    if lines and all(line.split(":",1)[0].lower() in URI_SCHEMES for line in lines):
+        return lines
+    return []
+
+def response_diagnostics(raw, core, content_type="unknown"):
+    """Summarize only safe response metadata; never include body/config values."""
+    text=raw.decode("utf-8-sig",errors="replace").strip()
+    ctype=(content_type or "unknown").split(";",1)[0].strip().lower()
+    info={"content_type":ctype or "unknown","size_bytes":len(raw),"detected_format":"unknown","root_json_type":"not-json","configuration_count":0,"outbound_count":0,"proxy_outbound_count":0,"parse_note":""}
+    if not text:
+        info["parse_note"]="пустое тело ответа"
+        return info
+    try:
+        root=json.loads(text)
+        info["root_json_type"]="array" if isinstance(root,list) else "object" if isinstance(root,dict) else type(root).__name__
+        configs=root if isinstance(root,list) else [root] if isinstance(root,dict) else []
+        info["configuration_count"]=len(configs)
+        info["outbound_count"]=sum(len(c.get("outbounds",[])) for c in configs if isinstance(c,dict) and isinstance(c.get("outbounds"),list))
+        info["proxy_outbound_count"]=sum(len(proxy_outbounds(c)) for c in configs if isinstance(c,dict))
+        info["detected_format"]="xray-json-array" if isinstance(root,list) else "xray-json-object" if isinstance(root,dict) else "json-"+info["root_json_type"]
+        if isinstance(root,list) and all(isinstance(item,str) for item in root):
+            info["detected_format"]="xray-uri-json-array"
+            info["configuration_count"]=len(root)
+            info["outbound_count"]=sum(1 for _ in root)
+            info["proxy_outbound_count"]=len(root)
+        return info
+    except json.JSONDecodeError as e:
+        info["parse_note"]=f"JSON syntax error at line {e.lineno}, column {e.colno}"
+    lines=_decoded_uri_lines(text)
+    if lines:
+        info.update(detected_format="xray-share-uri-list",root_json_type="not-json",configuration_count=len(lines),outbound_count=len(lines),proxy_outbound_count=len(lines),parse_note="")
+        return info
+    if core=="xray":
+        encoded=re.sub(r"\s+","",text)
+        try:
+            decoded=base64.b64decode(encoded+"="*((-len(encoded))%4),validate=True).decode()
+            lines=_decoded_uri_lines(decoded)
+            if lines:
+                info.update(detected_format="xray-share-uri-base64",configuration_count=len(lines),outbound_count=len(lines),proxy_outbound_count=len(lines),parse_note="")
+                return info
+        except (ValueError,UnicodeDecodeError):
+            pass
+    if core=="mihomo":
+        try:
+            import yaml
+            config=yaml.safe_load(text)
+            info["root_json_type"]="yaml-"+type(config).__name__
+            if isinstance(config,dict) and isinstance(config.get("proxies"),list):
+                info.update(detected_format="mihomo-yaml",configuration_count=1,outbound_count=len(config["proxies"]),proxy_outbound_count=sum(1 for p in config["proxies"] if isinstance(p,dict) and p.get("type") not in DIRECT_PROTOCOLS and p.get("type") not in ("select","url-test","fallback","load-balance","relay")),parse_note="")
+            else:
+                info["detected_format"]="yaml" if "yaml" in ctype or text.startswith(("proxies:","port:","mixed-port:")) else "unknown"
+        except Exception:
+            info["detected_format"]="yaml" if "yaml" in ctype or text.startswith(("proxies:","port:","mixed-port:")) else "unknown"
+    return info
+
+def diagnostic_line(meta, info):
+    return (f"Подписка: HTTP {meta.get('http_status','?')}, Content-Type={meta.get('content_type','unknown')[:100]}, "
+            f"bytes={meta.get('size_bytes',info.get('size_bytes',0))}, format={info.get('detected_format','unknown')}, "
+            f"root={info.get('root_json_type','unknown')}, configs={info.get('configuration_count',0)}, "
+            f"outbounds={info.get('outbound_count',0)} (proxy={info.get('proxy_outbound_count',0)})")
+
+def _configs_to_xray(configs):
+    named={}
+    outbound_total=0
+    proxy_total=0
+    for index,config in enumerate(configs,1):
+        if not isinstance(config,dict):
+            raise ValueError(f"Xray JSON: элемент конфигурации {index} имеет тип {type(config).__name__}, ожидался object")
+        outbounds=config.get("outbounds")
+        if not isinstance(outbounds,list):
+            raise ValueError(f"Xray JSON: конфигурация {index} не содержит массив outbounds")
+        outbound_total+=len(outbounds)
+        candidates=proxy_outbounds(config)
+        if not candidates:
+            raise ValueError(f"Xray JSON: конфигурация {index} не содержит proxy outbound")
+        proxy_total+=len(candidates)
+        selected=candidates[0]
+        name=config.get("remarks") or selected.get("tag") or f"Xray node {index}"
+        name=terminal(name).strip()[:100] or f"Xray node {index}"
+        original=name
+        suffix=2
+        while name in named:
+            name=f"{original} ({suffix})"; suffix+=1
+        named[name]=config
+    if not named:
+        raise ValueError("XRAY_JSON не содержит конфигураций")
+    return {"format":"xray-json","configurations":named,"nodes":list(named),"diagnostics":{"configuration_count":len(configs),"outbound_count":outbound_total,"proxy_outbound_count":proxy_total}}
+
+def isolate_xray_config(source, proxy_port):
+    """Keep the chosen proxy outbound and force the local SOCKS inbound to it."""
+    if not isinstance(source,dict): raise ValueError("Конфигурация выбранной ноды не является JSON object")
+    cfg=json.loads(json.dumps(source))
+    candidates=proxy_outbounds(cfg)
+    if not candidates: raise ValueError("В выбранной конфигурации Xray отсутствует proxy outbound")
+    outbound=json.loads(json.dumps(candidates[0]))
+    outbound["tag"]="fc-selected"
+    cfg["outbounds"]=[outbound]
+    cfg["inbounds"]=[{"tag":"fc-socks","listen":"127.0.0.1","port":proxy_port,"protocol":"socks","settings":{"auth":"noauth","udp":False}}]
+    cfg["routing"]={"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":["fc-socks"],"outboundTag":"fc-selected"}]}
+    return cfg
+
+def parse_subscription(raw, core, content_type="unknown"):
+    """Parse Xray config objects/arrays, share URI lists, or Mihomo YAML."""
     text=raw.decode("utf-8-sig",errors="replace").strip()
     if not text:
-        raise ValueError("Подписка вернула пустой ответ")
+        raise ValueError("ответ подписки пустой")
     if core=="mihomo":
-        try: config=yaml.safe_load(text)
-        except Exception: config=None
-        if not isinstance(config,dict) or not isinstance(config.get("proxies"),list):
-            raise ValueError("Для Mihomo ожидался YAML со списком proxies (проверьте SRH/формат подписки)")
+        import yaml
+        try:
+            config=yaml.safe_load(text)
+        except yaml.YAMLError as e:
+            mark=getattr(e,"problem_mark",None)
+            where=f"строка {mark.line+1}, столбец {mark.column+1}" if mark else "позиция неизвестна"
+            raise ValueError(f"ошибка YAML ({where}, {type(e).__name__})") from None
+        if not isinstance(config,dict): raise ValueError(f"корневой элемент Mihomo YAML имеет тип {type(config).__name__}, ожидался object")
+        if not isinstance(config.get("proxies"),list): raise ValueError("Mihomo YAML: отсутствует массив proxies")
         proxies=[x for x in config["proxies"] if isinstance(x,dict) and isinstance(x.get("name"),str) and x.get("type") not in ("direct","reject","pass","compatible","select","url-test","fallback","load-balance","relay")]
+        if not proxies: raise ValueError("Mihomo YAML: массив proxies не содержит отдельных proxy outbound")
         return proxies
+    json_error=None
+    json_parsed=False
     try:
-        config=json.loads(text)
-        if not isinstance(config,dict) or not isinstance(config.get("outbounds"),list): raise ValueError()
-        outbounds=[x for x in config["outbounds"] if isinstance(x,dict) and x.get("protocol") in ("vless","vmess","trojan","shadowsocks")]
-        if outbounds:
-            # Keep each server outbound isolated, preserving all transport/security fields.
-            for i,o in enumerate(outbounds): o.setdefault("tag",f"node-{i+1}")
-            return {"format":"xray-json","config":config,"nodes":[o["tag"] for o in outbounds]}
-    except (json.JSONDecodeError,ValueError):
-        pass
-    # XRAY_BASE64 is a base64-encoded list of Xray sharing URIs.
-    try:
+        root=json.loads(text)
+        json_parsed=True
+    except json.JSONDecodeError as e:
+        root=None
+        json_error=f"JSON syntax error at line {e.lineno}, column {e.colno}"
+    if json_parsed:
+        if isinstance(root,dict):
+            if not isinstance(root.get("outbounds"),list): raise ValueError("XRAY_JSON object не содержит массив outbounds")
+            return _configs_to_xray([root])
+        if isinstance(root,list):
+            if all(isinstance(x,dict) for x in root): return _configs_to_xray(root)
+            if all(isinstance(x,str) for x in root):
+                try: outbounds=[xray_share_uri(x) for x in root]
+                except (ValueError,TypeError) as e: raise ValueError(f"JSON-массив URI: ошибка разбора элемента ({e})") from None
+                return _configs_to_xray([{"remarks":o["tag"],"outbounds":[o]} for o in outbounds])
+            raise ValueError("XRAY_JSON root array должен содержать только Xray config objects либо share URI strings")
+        raise ValueError(f"XRAY_JSON имеет неподдерживаемый корневой тип {type(root).__name__}; ожидается object или array")
+    lines=_decoded_uri_lines(text)
+    source="обычный список URI"
+    base64_note=None
+    if not lines:
         encoded=re.sub(r"\s+","",text)
-        decoded=base64.b64decode(encoded+"="*((-len(encoded))%4),validate=True).decode()
-        lines=[line.strip() for line in decoded.splitlines() if line.strip()]
-        if lines and all(line.split(":",1)[0].lower() in ("vless","vmess","trojan","ss") for line in lines):
-            outbounds=[xray_share_uri(line) for line in lines]
-            tags=[o["tag"] for o in outbounds]
-            if len(set(tags))!=len(tags): raise ValueError("повторяющиеся имена серверов")
-            return {"format":"xray-json","config":{"log":{"loglevel":"warning"},"outbounds":outbounds},"nodes":tags}
-    except (ValueError,UnicodeDecodeError):
-        pass
-    raise ValueError("Для Xray ожидался XRAY_JSON (проверьте User-Agent и Subscription Response Rules)")
+        try:
+            decoded=base64.b64decode(encoded+"="*((-len(encoded))%4),validate=True).decode()
+        except (ValueError,UnicodeDecodeError):
+            decoded=""
+            base64_note="Base64 decode failed (invalid alphabet or UTF-8 payload)"
+        lines=_decoded_uri_lines(decoded)
+        source="XRAY_BASE64"
+        if decoded and not lines:
+            base64_note="Base64 payload does not contain supported share URI lines"
+    if lines:
+        try: outbounds=[xray_share_uri(line) for line in lines]
+        except (ValueError,TypeError,KeyError) as e: raise ValueError(f"{source}: ошибка разбора URI ({e})") from None
+        result=_configs_to_xray([{"remarks":o["tag"],"outbounds":[o]} for o in outbounds])
+        result["format"]="xray-share-uri-list" if source=="обычный список URI" else "xray-share-uri-base64"
+        result["diagnostics"]["configuration_count"]=len(lines)
+        return result
+    reasons=[]
+    if json_error: reasons.append(json_error)
+    if base64_note and not ((content_type or "").lower().startswith("application/json")):
+        reasons.append(base64_note)
+    detail="; ".join(reasons) or "неизвестный формат"
+    if "yaml" in (content_type or "").lower() or text.startswith(("proxies:","port:","mixed-port:")):
+        detail="ответ похож на YAML, но для Xray требуется XRAY_JSON или список share URI"
+    raise ValueError(f"Xray: {detail}; ожидается XRAY_JSON object/array, share URI list или XRAY_BASE64")
 
 def terminal(s):
     return "".join(c if c.isprintable() else "?" for c in str(s))
@@ -230,12 +400,17 @@ def load_nodes(core="xray", hwid=None, user_agent=None, url=None):
         if not sys.stdin.isatty():
             raise RuntimeError("Для скрытого ввода подписки нужен интерактивный терминал")
         url = getpass.getpass("Ссылка подписки (скрытый ввод): ")
-    raw, headers = fetch_subscription(url,core,hwid,user_agent)
-    proxies = parse_subscription(raw,core)
+    raw, meta = fetch_subscription(url,core,hwid,user_agent)
+    info=response_diagnostics(raw,core,meta.get("content_type","unknown"))
+    print(diagnostic_line(meta,info))
+    try:
+        proxies = parse_subscription(raw,core,meta.get("content_type","unknown"))
+    except ValueError as e:
+        raise ValueError(f"{e}; {diagnostic_line(meta,info)}") from None
     names = proxies.get("nodes",[]) if core=="xray" and isinstance(proxies,dict) else [x["name"] for x in proxies]
     if not names or len(set(names)) != len(names) or "DIRECT baseline" in names:
         raise ValueError("Нет подходящих нод либо есть повторяющиеся или зарезервированные имена")
-    return proxies,headers
+    return proxies,meta.get("headers",{})
 
 def get_mihomo(a):
     if getattr(a,"mihomo",None):
@@ -312,12 +487,14 @@ def benchmark(a, proxies=None, selected=None):
         raise ValueError("Порты прокси и API должны различаться")
     core_version="DIRECT"
     xray_base=None
+    xray_configurations=None
     if proxies is None:
         names=[]
     elif getattr(a,"core","mihomo")=="xray":
-        if not isinstance(proxies,dict) or proxies.get("format")!="xray-json":
-            raise ValueError("Xray требует Remnawave XRAY_JSON")
-        xray_base=proxies["config"]
+        if not isinstance(proxies,dict) or proxies.get("format") not in ("xray-json","xray-share-uri-list","xray-share-uri-base64"):
+            raise ValueError("Xray требует распознанную XRAY_JSON или share URI подписку")
+        xray_configurations=proxies.get("configurations")
+        xray_base=proxies.get("config")
         names=[n for n in proxies["nodes"] if selected is None or n in selected]
     else:
         names=[x["name"] for x in proxies if selected is None or x["name"] in selected]
@@ -392,12 +569,9 @@ def benchmark(a, proxies=None, selected=None):
                     else:
                         if proc is not None:
                             proc.terminate(); proc.wait(timeout=5); proc=None
-                        cfg=json.loads(json.dumps(xray_base))
-                        outbound=next((x for x in cfg["outbounds"] if x.get("tag")==name),None)
-                        if not outbound: raise RuntimeError("Выбранный outbound отсутствует в конфигурации Xray")
-                        cfg["outbounds"]=[outbound]
-                        cfg["inbounds"]=[{"tag":"fc-socks","listen":"127.0.0.1","port":a.proxy_port,"protocol":"socks","settings":{"auth":"noauth","udp":False}}]
-                        cfg["routing"]={"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":["fc-socks"],"outboundTag":name}]}
+                        source=(xray_configurations or {}).get(name) if xray_configurations else xray_base
+                        if not isinstance(source,dict): raise RuntimeError("Конфигурация выбранной ноды отсутствует")
+                        cfg=isolate_xray_config(source,a.proxy_port)
                         (d/"config.json").write_text(json.dumps(cfg))
                         log=(d/"xray.log").open("w+")
                         proc=subprocess.Popen([exe,"run","-c",str(d/"config.json")],stdout=log,stderr=log,env=CLEAN_ENV)

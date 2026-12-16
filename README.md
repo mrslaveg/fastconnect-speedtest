@@ -26,7 +26,9 @@ FASTCONNECT_SPEEDTEST_REF=codex/v0.4 bash <(curl -fsSL https://raw.githubusercon
 
 Для Remnawave запросы отправляют постоянный случайный HWID приложения из `~/.local/share/fastconnect-speedtest/device-id` (права 0600; каталог 0700), а также `x-device-os`, `x-ver-os`, `x-device-model` и стабильный `User-Agent` для SRH. Исходный machine-id не читается. HWID можно переопределить для диагностики через `--hwid`; `--user-agent` помогает проверить SRH. Ошибки лимита HWID и отказа выдачи показываются без URL подписки. При выключенной HWID-защите сервер может просто игнорировать заголовок.
 
-Xray принимает XRAY_JSON как готовую конфигурацию либо XRAY_BASE64 со стандартными ссылками VLESS, VMess, Trojan и Shadowsocks. Для JSON конфигурация изолируется до выбранного outbound. Mihomo ожидает полный YAML с inline `proxies`. Несовпадение формата с `User-Agent`/Subscription Response Rules завершается явной ошибкой. Сложные и нестандартные share URI следует проверить на реальной выдаче до использования результатов.
+Xray принимает XRAY_JSON как один config object или массив отдельных Xray конфигураций, обычный список share URI, а также XRAY_BASE64 со ссылками VLESS, VMess, Trojan и Shadowsocks. JSON-конфиги обрабатываются отдельно; на время замера inbound и routing изолируются до выбранного proxy outbound. URI-конвертер сохраняет VLESS encryption/flow, REALITY параметры, RAW header и XHTTP mode/path/host/extra. Mihomo ожидает полный YAML с inline `proxies` и использует прежний `User-Agent: SSClash`.
+
+После получения подписки выводится безопасная сводка: HTTP status, Content-Type, размер, распознанный формат, корневой JSON-тип, число конфигураций и outbound. Ошибки парсинга показывают причину и позицию, но не печатают URL, тело, UUID, HWID или ключи. Сложные и нестандартные share URI всё равно следует сверить с настоящим клиентом Xray перед использованием результатов.
 
 ## Методика и отчёты
 
