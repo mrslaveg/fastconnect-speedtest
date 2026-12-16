@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 VERSION = "0.4.0-dev"
 CLEAN_ENV = {k:v for k,v in os.environ.items() if k.lower() not in ("http_proxy","https_proxy","all_proxy","no_proxy")}
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-DEFAULTS = dict(rounds=3, download_mb=10, upload_mb=20, timeout=30)
+DEFAULTS = dict(rounds=3, download_mb=50, upload_mb=50, timeout=30)
 HOST = re.sub(r"[^a-zA-Z0-9._-]", "_", socket.gethostname())
 FIELDS = ["node","download_mbps","upload_mbps","down_ok","up_ok","down_failed","up_failed","errors","download_pct_median","upload_pct_median","speedtest_version","core","core_version","timestamp_utc","host","architecture","rounds","download_mb","upload_mb","timeout","health","median_method"]
 
