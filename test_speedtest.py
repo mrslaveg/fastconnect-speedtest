@@ -106,7 +106,7 @@ class SpeedTestTests(unittest.TestCase):
         self.assertEqual(isolated["outbounds"][0]["protocol"],"vless")
         self.assertEqual(isolated["inbounds"][0]["listen"],"127.0.0.1")
         self.assertEqual(isolated["routing"]["rules"][0]["outboundTag"],"fc-selected")
-        self.assertEqual(isolated["dns"],{"queryStrategy":"UseIPv4"})
+        self.assertNotIn("dns",isolated)
         self.assertNotIn("api",isolated); self.assertNotIn("observatory",isolated); self.assertNotIn("remarks",isolated)
         with self.assertRaisesRegex(ValueError,"отсутствует proxy outbound"):
             s.isolate_xray_config({"outbounds":[{"protocol":"freedom","tag":"direct"}]},17890)

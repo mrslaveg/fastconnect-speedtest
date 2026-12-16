@@ -266,7 +266,7 @@ def _configs_to_xray(configs):
     return {"format":"xray-json","configurations":named,"nodes":list(named),"diagnostics":{"configuration_count":len(configs),"outbound_count":outbound_total,"proxy_outbound_count":proxy_total}}
 
 def isolate_xray_config(source, proxy_port):
-    """Keep the chosen proxy outbound and force the local SOCKS inbound to it."""
+    """Keep the chosen outbound and use only host DNS for the isolated speed test."""
     if not isinstance(source,dict): raise ValueError("Конфигурация выбранной ноды не является JSON object")
     cfg=json.loads(json.dumps(source))
     candidates=proxy_outbounds(cfg)
@@ -276,6 +276,11 @@ def isolate_xray_config(source, proxy_port):
     cfg["outbounds"]=[outbound]
     cfg["inbounds"]=[{"tag":"fc-socks","listen":"127.0.0.1","port":proxy_port,"protocol":"socks","settings":{"auth":"noauth","udp":False}}]
     cfg["routing"]={"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":["fc-socks"],"outboundTag":"fc-selected"}]}
+    # Subscription DNS rules can depend on external geodata (for example
+    # geosite:category-ru), and are unrelated to measuring this single outbound.
+    # Removing the local DNS policy lets Xray use the host resolver without
+    # requiring or modifying system geodata files.
+    cfg.pop("dns",None)
     # These sections may reference the subscription's original inbounds/outbounds.
     # They are not used by the local speed test and can make Xray refuse to start
     # after we replace those listeners/routes.
