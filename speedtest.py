@@ -99,21 +99,21 @@ def load_nodes():
 def get_mihomo(a):
     if a.mihomo:
         return a.mihomo
-    if shutil.which("mihomo"):
-        return shutil.which("mihomo")
     helper = pathlib.Path(__file__).with_name("mihomo.sh")
     if not helper.is_file():
+        if shutil.which("mihomo"):
+            return shutil.which("mihomo")
         raise RuntimeError("Mihomo missing; use run.sh or --mihomo")
     target = helper.with_name("mihomo")
     if not target.is_file():
         subprocess.run(["bash",str(helper),str(target)],check=True)
     return str(target)
 
-def error_type(error):
+def error_type(error, upload=False):
     if not error:
         return ""
     if "curl=28" in error:
-        return "timeout_after_upload" if "HTTP=100" in error else "timeout"
+        return "timeout_with_interim_http_response" if upload and "HTTP=100" in error else "timeout"
     if "curl=56" in error:
         return "receive_or_connection_error"
     return "transfer_or_http_error"
@@ -216,7 +216,7 @@ def benchmark(a, proxies=None, selected=None):
                             values.append(v)
                         if e:
                             errors.append(direction+": "+e)
-                        details.append(dict(node=name,round=i,direction=direction,mbps=v,ttfb_ms=t,error_type=error_type(e),error=e))
+                        details.append(dict(node=name,round=i,direction=direction,mbps=v,ttfb_ms=t,error_type=error_type(e,upload),error=e))
                         save()
                 rows.append(dict(node=name,download_mbps=med(ds),upload_mbps=med(us),down_ok=len(ds),up_ok=len(us),errors="; ".join(errors)))
                 save()
