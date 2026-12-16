@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-VERSION = "0.3-dev"
+VERSION = "0.3"
 CLEAN_ENV = {k:v for k,v in os.environ.items() if k.lower() not in ("http_proxy","https_proxy","all_proxy","no_proxy")}
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 DEFAULTS = dict(rounds=3, download_mb=10, upload_mb=20, timeout=15)
@@ -36,13 +36,13 @@ def color(s, n=33):
 def positive(s):
     n = int(s)
     if n < 1:
-        raise argparse.ArgumentTypeError("must be positive")
+        raise argparse.ArgumentTypeError("значение должно быть положительным")
     return n
 
 def port(s):
     n = positive(s)
     if n > 65535:
-        raise argparse.ArgumentTypeError("invalid port")
+        raise argparse.ArgumentTypeError("недопустимый порт")
     return n
 
 def med(values):
@@ -68,32 +68,32 @@ def report_path():
     return pathlib.Path(f"fastconnect-speedtest_{HOST}_{stamp}.csv")
 
 def display(rows):
-    print("\n" + color("RESULTS (Mbps)"))
-    print(f"{'Node':30} {'DOWN':>10} {'UP':>10} {'OK D/U':>10}")
+    print("\n" + color("РЕЗУЛЬТАТЫ (Мбит/с)"))
+    print(f"{'Нода':30} {'Загрузка':>10} {'Отдача':>10} {'Успешно':>10}")
     for r in sorted(rows,key=lambda x:(x["node"]!="DIRECT baseline", -(x["download_mbps"] or 0))):
         d = "-" if r["download_mbps"] is None else f'{r["download_mbps"]:.2f}'
         u = "-" if r["upload_mbps"] is None else f'{r["upload_mbps"]:.2f}'
-        print(f'{terminal(r["node"])[:30]:30} {d:>10} {u:>10} {r["down_ok"]:>4}/{r["up_ok"]:<4}')
+        print(f'{terminal("DIRECT (без прокси)" if r["node"]=="DIRECT baseline" else r["node"])[:30]:30} {d:>10} {u:>10} {r["down_ok"]:>4}/{r["up_ok"]:<4}')
 
 def load_nodes():
     import yaml
     if not sys.stdin.isatty():
-        raise RuntimeError("Interactive terminal required for hidden subscription input")
-    url = getpass.getpass("Subscription URL (hidden): ")
+        raise RuntimeError("Для скрытого ввода подписки нужен интерактивный терминал")
+    url = getpass.getpass("Ссылка подписки (скрытый ввод): ")
     if urllib.parse.urlsplit(url).scheme not in ("https","http"):
-        raise ValueError("Expected HTTP(S) subscription")
+        raise ValueError("Требуется подписка HTTP(S)")
     req = urllib.request.Request(url,headers={"User-Agent":"SSClash"})
     with OPENER.open(req,timeout=30) as r:
         raw = r.read(16*1024*1024+1)
     if len(raw)>16*1024*1024:
-        raise ValueError("Subscription too large")
+        raise ValueError("Слишком большая подписка")
     config = yaml.safe_load(raw)
     if not isinstance(config,dict) or not isinstance(config.get("proxies"),list):
-        raise ValueError("Expected full Mihomo YAML with inline proxies")
+        raise ValueError("Требуется полный YAML Mihomo со списком proxies")
     proxies = [x for x in config["proxies"] if isinstance(x,dict) and isinstance(x.get("name"),str) and x.get("type") not in ("direct","reject","pass","compatible")]
     names = [x["name"] for x in proxies]
     if not names or len(set(names)) != len(names) or "DIRECT baseline" in names:
-        raise ValueError("No usable nodes or duplicate/reserved names")
+        raise ValueError("Нет подходящих нод либо есть повторяющиеся или зарезервированные имена")
     return proxies
 
 def get_mihomo(a):
@@ -103,7 +103,7 @@ def get_mihomo(a):
     if not helper.is_file():
         if shutil.which("mihomo"):
             return shutil.which("mihomo")
-        raise RuntimeError("Mihomo missing; use run.sh or --mihomo")
+        raise RuntimeError("Mihomo не найден; используйте run.sh или --mihomo")
     target = helper.with_name("mihomo")
     if not target.is_file():
         subprocess.run(["bash",str(helper),str(target)],check=True)
@@ -131,23 +131,23 @@ def bench(a, proxy, upload, payload):
         if r.returncode or not 200<=code<300 or actual < (expected if upload else min(expected,1000000)):
             return None,None,f'curl={r.returncode}, HTTP={int(code)}, bytes={int(actual)}: {r.stderr.strip()}'
         if not upload and actual != expected:
-            print(f' [received {actual/1e6:.2f} MB of {expected/1e6:.2f} MB]',end='',flush=True)
+            print(f' [получено {actual/1e6:.2f} МБ из {expected/1e6:.2f} МБ]',end='',flush=True)
         return (su if upload else sd)*8/1e6,tt*1000,''
     except ValueError: return None,None,'invalid curl output'
 
 def benchmark(a, proxies=None, selected=None):
     if not shutil.which("curl"):
-        raise RuntimeError("curl required")
+        raise RuntimeError("Требуется curl")
     if a.proxy_port == a.api_port and proxies:
-        raise ValueError("Proxy and API ports must differ")
+        raise ValueError("Порты прокси и API должны различаться")
     names = [] if proxies is None else [x["name"] for x in proxies if selected is None or x["name"] in selected]
     if proxies is not None and not names:
-        raise ValueError("No matching nodes")
+        raise ValueError("Нет подходящих нод")
     names = (["DIRECT baseline"] if not a.no_baseline or proxies is None else []) + names
     path = pathlib.Path(a.output) if a.output else report_path()
     detail_path = path.with_name(path.stem+"_measurements.csv")
     if path == detail_path:
-        raise ValueError("Invalid output path")
+        raise ValueError("Некорректный путь отчёта")
     rows, details = [], []
     def save():
         fleet = [r for r in rows if r["node"]!="DIRECT baseline"]
@@ -189,29 +189,31 @@ def benchmark(a, proxies=None, selected=None):
                 proc=subprocess.Popen([get_mihomo(a),"-d",str(d),"-f",str(d/"config.yaml")],stdout=log,stderr=log,env=CLEAN_ENV)
                 for _ in range(60):
                     if proc.poll() is not None:
-                        raise RuntimeError("Mihomo exited; check config and ports")
+                        raise RuntimeError("Mihomo завершился; проверьте конфигурацию и порты")
                     try:
                         api("/version")
                         break
                     except Exception:
                         time.sleep(.5)
                 else:
-                    raise RuntimeError("Mihomo API not ready")
+                    raise RuntimeError("API Mihomo не готов")
             for idx,name in enumerate(names,1):
-                print(f"\n[{idx}/{len(names)}] {terminal(name)}",flush=True)
+                label_name = "DIRECT (без явного прокси)" if name=="DIRECT baseline" else terminal(name)
+                print(f"\n[{idx}/{len(names)}] {label_name}",flush=True)
                 proxy=name!="DIRECT baseline"
                 if proxy:
                     route="/proxies/"+urllib.parse.quote(group,safe="")
                     api(route,{"name":name})
                     if api(route).get("now")!=name:
-                        raise RuntimeError("Node selection failed")
+                        raise RuntimeError("Не удалось выбрать ноду")
                 ds,us,errors=[],[],[]
                 for i in range(1,a.rounds+1):
                     for upload,values in ((False,ds),(True,us)):
                         direction="UP" if upload else "DOWN"
-                        print(f"  {i}/{a.rounds} {direction} ...",end="",flush=True)
+                        label="Отдача" if upload else "Загрузка"
+                        print(f"  {i}/{a.rounds} {label} ...",end="",flush=True)
                         v,t,e=bench(a,proxy,upload,str(payload))
-                        print(f" {v:.2f} Mbps" if v is not None else f" ERROR: {terminal(e)}",flush=True)
+                        print(f" {v:.2f} Мбит/с" if v is not None else f" ОШИБКА: {terminal(e)}",flush=True)
                         if v is not None:
                             values.append(v)
                         if e:
@@ -220,9 +222,9 @@ def benchmark(a, proxies=None, selected=None):
                         save()
                 rows.append(dict(node=name,download_mbps=med(ds),upload_mbps=med(us),down_ok=len(ds),up_ok=len(us),errors="; ".join(errors)))
                 save()
-                print(f"{terminal(name)}: down={med(ds)} up={med(us)} Mbps (DOWN {len(ds)}/{a.rounds}, UP {len(us)}/{a.rounds})")
+                print(f"{label_name}: загрузка={med(ds)} отдача={med(us)} Мбит/с (загрузка {len(ds)}/{a.rounds}, отдача {len(us)}/{a.rounds})")
         except KeyboardInterrupt:
-            print("\nInterrupted; completed results saved.")
+            print("\nПрервано; завершённые результаты сохранены.")
         finally:
             if proc is not None:
                 proc.terminate()
@@ -235,10 +237,10 @@ def benchmark(a, proxies=None, selected=None):
                 log.close()
     display(rows)
     if rows:
-        print("Fleet median DOWN/UP:",med([r["download_mbps"] for r in rows if r["node"]!="DIRECT baseline" and r["down_ok"]==a.rounds]),med([r["upload_mbps"] for r in rows if r["node"]!="DIRECT baseline" and r["up_ok"]==a.rounds]),"Mbps")
-        print("Saved:",path)
+        print("Медиана нод (загрузка/отдача):",med([r["download_mbps"] for r in rows if r["node"]!="DIRECT baseline" and r["down_ok"]==a.rounds]),med([r["upload_mbps"] for r in rows if r["node"]!="DIRECT baseline" and r["up_ok"]==a.rounds]),"Мбит/с")
+        print("Отчёт:",path)
     if details:
-        print("Measurements:",detail_path)
+        print("Отдельные замеры:",detail_path)
     return rows
 
 def select_nodes(proxies):
@@ -246,7 +248,7 @@ def select_nodes(proxies):
     for i,name in enumerate(names,1):
         print(f"{i:3}. {terminal(name)}")
     while True:
-        raw=input("Node numbers (comma-separated), Enter = ALL: ").strip()
+        raw=input("Номера нод через запятую (Enter — все): ").strip()
         if not raw:
             return set(names)
         try:
@@ -255,7 +257,7 @@ def select_nodes(proxies):
                 raise ValueError()
             return {names[i-1] for i in indices}
         except ValueError:
-            print("Invalid selection; try again.")
+            print("Некорректный выбор. Повторите.")
 
 def ask_int(label,default):
     while True:
@@ -265,17 +267,17 @@ def ask_int(label,default):
         try:
             return positive(raw)
         except (ValueError,argparse.ArgumentTypeError):
-            print("Enter a positive integer.")
+            print("Введите положительное целое число.")
 
 def history():
     files=sorted(pathlib.Path.cwd().glob("fastconnect-speedtest*.csv"),key=lambda x:x.stat().st_mtime,reverse=True)
     files=[f for f in files if not f.stem.endswith("_measurements")]
     if not files:
-        print("No reports in current directory.")
+        print("В текущем каталоге нет отчётов.")
         return
     for i,f in enumerate(files[:30],1):
         print(f"{i:2}. {terminal(f.name)}")
-    raw=input("Report number (Enter = back): ").strip()
+    raw=input("Номер отчёта (Enter — назад): ").strip()
     if raw:
         try:
             i=int(raw)
@@ -288,23 +290,23 @@ def history():
                     r[k]=float(r[k]) if r[k] else None
             display(rows)
         except (ValueError,KeyError,OSError):
-            print("Invalid report or selection.")
+            print("Некорректный отчёт или номер.")
 
 def menu(a):
     proxies=None
     while True:
         print("\n"+color("◆ FASTCONNECT SPEEDTEST "+VERSION))
-        print(f"Host: {HOST} | {terminal(os.uname().machine)}")
-        print("[1] Full speedtest (default)\n[2] Quick speedtest\n[3] DIRECT speedtest\n[4] Custom speedtest\n[5] Test history\n[0] Exit")
+        print(f"Хост: {HOST} | {terminal(os.uname().machine)}")
+        print("[1] Полный тест (по умолчанию)\n[2] Быстрый тест\n[3] Прямое подключение (DIRECT)\n[4] Пользовательский тест\n[5] История тестирования\n[0] Выход")
         try:
-            choice=input("Select option [1]: ").strip() or "1"
+            choice=input("Выберите пункт [1]: ").strip() or "1"
             if choice=="0":
                 return
             if choice=="5":
                 history()
                 continue
             if choice not in ("1","2","3","4"):
-                print("Invalid option")
+                print("Некорректный пункт")
                 continue
             opts=argparse.Namespace(**vars(a))
             for k,v in DEFAULTS.items():
@@ -318,16 +320,16 @@ def menu(a):
                 opts.rounds=1
             if choice=="4":
                 selected=select_nodes(proxies)
-                for k,label in [("rounds","Rounds"),("download_mb","Download MB"),("upload_mb","Upload MB"),("timeout","Request timeout seconds")]:
+                for k,label in [("rounds","Количество замеров"),("download_mb","Объём загрузки, МБ"),("upload_mb","Объём отдачи, МБ"),("timeout","Таймаут запроса, сек.")]:
                     setattr(opts,k,ask_int(label,getattr(opts,k)))
-                opts.no_baseline=input("DIRECT baseline [Y/n]: ").strip().lower()=="n"
+                opts.no_baseline=input("Тест прямого подключения [Д/н]: ").strip().lower() in ("n","no","н","нет")
             benchmark(opts,None if choice=="3" else proxies,selected)
         except (EOFError,KeyboardInterrupt):
-            print("\nReturning to shell.")
+            print("\nВыход в командную строку.")
             return
         except Exception as e:
             # Do not expose subscription URLs or credentials in exceptions.
-            print("Test failed:",type(e).__name__)
+            print("Ошибка тестирования:",type(e).__name__)
 
 def main(argv=None):
     if argv is None:
@@ -340,13 +342,13 @@ def main(argv=None):
     p.add_argument("--proxy-port",type=port,default=17890)
     p.add_argument("--api-port",type=port,default=19090)
     p.add_argument("--direct-only",action="store_true")
-    p.add_argument("--filter",help="Case-insensitive substring in node name")
+    p.add_argument("--filter",help="Часть имени ноды без учёта регистра")
     p.add_argument("--no-baseline",action="store_true")
     p.add_argument("--menu",action="store_true")
     a=p.parse_args(argv)
     if a.menu or not argv:
         if not sys.stdin.isatty():
-            p.error("Menu requires a terminal")
+            p.error("Для меню требуется интерактивный терминал")
         menu(a)
         return
     try:
@@ -354,7 +356,7 @@ def main(argv=None):
         selected=None if not a.filter or proxies is None else {x["name"] for x in proxies if a.filter.casefold() in x["name"].casefold()}
         benchmark(a,proxies,selected)
     except (Exception,KeyboardInterrupt) as e:
-        print("Test failed:",type(e).__name__,file=sys.stderr)
+        print("Ошибка тестирования:",type(e).__name__,file=sys.stderr)
         raise SystemExit(1)
 
 if __name__=="__main__":
