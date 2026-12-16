@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-base=https://raw.githubusercontent.com/mrslaveg/fastconnect-speedtest/main
+ref=${FASTCONNECT_SPEEDTEST_REF:-main}
+base=https://raw.githubusercontent.com/mrslaveg/fastconnect-speedtest/$ref
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 if ! command -v python3 >/dev/null || ! command -v gzip >/dev/null || ! python3 -c 'import yaml' 2>/dev/null; then
@@ -23,4 +24,5 @@ fi
 fetch() { curl -q --proto '=https' --proto-redir '=https' -fLSs --retry 2 --connect-timeout 10 --max-time 180 "$1" -o "$2"; }
 fetch "$base/speedtest.py" "$work/speedtest.py"
 fetch "$base/mihomo.sh" "$work/mihomo.sh"
+fetch "$base/xray.sh" "$work/xray.sh"
 python3 "$work/speedtest.py" "$@"
