@@ -7,6 +7,11 @@ import contextlib
 import io
 import json
 import urllib.parse
+import hashlib
+import os
+import shutil
+import subprocess
+import zipfile
 from unittest.mock import patch
 from email.message import Message
 from urllib.error import HTTPError
@@ -60,6 +65,27 @@ class SpeedTestTests(unittest.TestCase):
         data=s.parse_subscription(b'{"outbounds":[{"protocol":"vless","tag":"DE"},{"protocol":"freedom","tag":"direct"}]}',"xray")
         self.assertEqual(data["nodes"],["DE"])
         self.assertEqual(data["diagnostics"],{"configuration_count":1,"outbound_count":2,"proxy_outbound_count":1})
+
+    def test_xray_downloader_uses_release_asset_digest(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d); fakebin=root/"bin"; fakebin.mkdir()
+            archive=root/"xray.zip"
+            with zipfile.ZipFile(archive,"w") as z: z.writestr("xray","#!/bin/sh\necho 'Xray test binary'\n")
+            digest=hashlib.sha256(archive.read_bytes()).hexdigest()
+            release=root/"release.json"
+            release.write_text(json.dumps({"tag_name":"v26.11.9","draft":False,"prerelease":False,"assets":[{"name":"Xray-linux-64.zip","browser_download_url":"https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip","digest":"sha256:"+digest}]}))
+            curl=fakebin/"curl"
+            curl.write_text("#!/usr/bin/env python3\nimport os,sys,shutil\na=sys.argv[1:]\nu=next(x for x in a if x.startswith('https://'))\nd=a[a.index('-o')+1]\ns=os.environ['FAKE_RELEASE_JSON'] if 'api.github.com' in u else os.environ['FAKE_XRAY_ARCHIVE']\nshutil.copyfile(s,d)\n")
+            curl.chmod(0o700)
+            uname=fakebin/"uname"
+            uname.write_text("#!/bin/sh\n[ \"$1\" = -s ] && echo Linux || echo x86_64\n")
+            uname.chmod(0o700)
+            target=root/"xray-installed"
+            env=os.environ.copy(); env.update(PATH=str(fakebin)+os.pathsep+env.get("PATH",""),FAKE_RELEASE_JSON=str(release),FAKE_XRAY_ARCHIVE=str(archive))
+            run=subprocess.run(["bash",str(pathlib.Path(s.__file__).with_name("xray.sh")),str(target),"latest"],capture_output=True,text=True,env=env)
+            self.assertEqual(run.returncode,0,run.stderr+run.stdout)
+            self.assertTrue(target.is_file())
+            self.assertIn("Xray test binary",run.stdout)
 
     def test_xray_json_array_of_complete_configs(self):
         configs=[

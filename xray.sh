@@ -16,21 +16,28 @@ if [[ "$version" == latest ]]; then release_url=https://api.github.com/repos/XTL
 else [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Некорректная версия Xray" >&2; exit 1; }; release_url="https://api.github.com/repos/XTLS/Xray-core/releases/tags/$version"; fi
 fetch "$release_url" "$work/release.json"
 python3 - "$work/release.json" "$asset_name" > "$work/assets" <<'PY'
-import json,sys
-r=json.load(open(sys.argv[1]))
+import json,re,sys
+r=json.load(open(sys.argv[1],encoding='utf-8'))
 if r.get('prerelease') or r.get('draft'):
     raise SystemExit('Последний релиз Xray не является стабильным')
-assets={a['name']:a['browser_download_url'] for a in r.get('assets',[])}
+assets={a['name']:a for a in r.get('assets',[])}
 name=sys.argv[2]
-if name not in assets or 'sha256sum.txt' not in assets:
-    raise SystemExit('В официальном стабильном релизе Xray отсутствует архив или файл контрольных сумм')
-print(assets[name]); print(assets['sha256sum.txt'])
+asset=assets.get(name)
+if not asset:
+    raise SystemExit('В официальном стабильном релизе Xray отсутствует архив '+name)
+url=asset.get('browser_download_url','')
+expected=f"https://github.com/XTLS/Xray-core/releases/download/{r['tag_name']}/{name}"
+if url!=expected:
+    raise SystemExit('Ссылка на архив Xray не совпадает с официальным URL релиза')
+digest=asset.get('digest') or ''
+if not re.fullmatch(r'sha256:[a-fA-F0-9]{64}',digest):
+    raise SystemExit('В метаданных выбранного asset Xray отсутствует SHA256')
+print(url); print(digest[7:])
 PY
 mapfile -t urls < "$work/assets"
 fetch "${urls[0]}" "$work/xray.zip"
-fetch "${urls[1]}" "$work/sha256sum.txt"
-expected=$(awk -v n="$asset_name" '$2==n || $2=="*"n {print $1; exit}' "$work/sha256sum.txt")
-[[ "$expected" =~ ^[a-fA-F0-9]{64}$ ]] || { echo "Для архива Xray нет SHA256" >&2; exit 1; }
+expected=${urls[1]}
+[[ "$expected" =~ ^[a-fA-F0-9]{64}$ ]] || { echo "Некорректная SHA256 в метаданных asset Xray" >&2; exit 1; }
 printf '%s  %s\n' "$expected" "$work/xray.zip" | sha256sum -c -
 python3 - "$work/xray.zip" "$target.tmp" <<'PY'
 import sys,zipfile

@@ -441,7 +441,10 @@ def get_xray(a):
     requested=getattr(a,"xray_version","latest") or "latest"
     target=cache/("xray-"+requested.replace("/","_"))
     if not target.is_file():
-        subprocess.run(["bash",str(helper),str(target),requested],check=True)
+        try:
+            subprocess.run(["bash",str(helper),str(target),requested],check=True)
+        except subprocess.CalledProcessError as e:
+            raise RuntimeError(f"Не удалось загрузить Xray из официального релиза (код {e.returncode}); см. причину загрузчика выше") from None
     return str(target)
 
 def error_type(error, upload=False):
