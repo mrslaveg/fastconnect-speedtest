@@ -1,63 +1,45 @@
-# FastConnect SpeedTest v0.2
+# FastConnect SpeedTest v0.3-dev
 
-Последовательное тестирование скорости всех VPN-нод из подписки Mihomo на Linux VPS или обычном Linux-компьютере.
+Интерактивная консольная утилита диагностики VPN-нод. Это тестовая ветка; стабильная v0.2 остаётся в main.
 
-## Запуск одной командой
+## Запуск тестовой версии
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/mrslaveg/fastconnect-speedtest/main/run.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/mrslaveg/fastconnect-speedtest/develop/v0.3/run.sh)
 ```
 
-Быстрый тест (один замер на ноду):
+Enter выбирает Full: все ноды, DIRECT baseline, три замера, Download 10 MB, Upload 20 MB, таймаут 15 секунд. Введите ссылку подписки скрытым вводом один раз за сеанс.
+
+- Full: стандартный тест всех нод.
+- Quick: один замер на направление для всех нод.
+- DIRECT: только канал VPS, без подписки и скачивания Mihomo.
+- Custom: выбор нод по номерам через запятую (Enter = все), размеры, число раундов, таймаут, включение baseline. Не меняет Full/Quick.
+- History: просмотр предыдущих стандартно названных CSV в текущем каталоге.
+- Exit: выход.
+
+## CLI
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/mrslaveg/fastconnect-speedtest/main/run.sh) --rounds 1
+bash <(curl -fsSL https://raw.githubusercontent.com/mrslaveg/fastconnect-speedtest/develop/v0.3/run.sh) --rounds 1
+bash <(curl -fsSL https://raw.githubusercontent.com/mrslaveg/fastconnect-speedtest/develop/v0.3/run.sh) --direct-only
+bash <(curl -fsSL https://raw.githubusercontent.com/mrslaveg/fastconnect-speedtest/develop/v0.3/run.sh) --filter Austria --timeout 30
 ```
 
-Требуется Bash, curl и интерактивный терминал. Поддерживаемые целевые системы: Debian, Ubuntu, Fedora на Linux AMD64/ARM64. При отсутствии Python 3, PyYAML или gzip скрипт предложит системную установку через apt/dnf (root или sudo). Оригинальный стабильный Mihomo скачивается из официального репозитория MetaCubeX с проверкой SHA256 по метаданным GitHub Release. Если digest отсутствует, загрузчик завершится с ошибкой. Для проверки перед запуском можно отдельно скачать и прочитать run.sh и speedtest.py.
+Поддерживаются прежние --rounds, --download-mb, --upload-mb, --output, --proxy-port, --api-port, --mihomo и новые --direct-only, --filter (подстрока имени), --timeout, --no-baseline, --menu.
 
-После запуска вставьте URL полной YAML-подписки Mihomo со списком proxies. Ввод скрыт. URI-подписки и конфигурации только с proxy-providers не поддерживаются.
+## Отчёты
 
-## Методика
+Уникальный CSV с hostname и UTC timestamp, рядом CSV отдельных измерений с суффиксом _measurements. Итоговая таблица сортируется по Download. Завершённые ноды сохраняются после каждой ноды, отдельные замеры — после каждого запроса. При явном --output файл может быть заменён.
 
-- DIRECT baseline перед тестом нод.
-- Последовательные Download / Upload через Cloudflare speed endpoints.
-- По умолчанию три замера, медиана успешных результатов.
-- Download 10 MB, Upload 20 MB, таймаут каждого запроса 15 секунд.
-- Download может учитывать частичный ответ от 1 MB при успешном HTTP-запросе.
-- Медиана парка рассчитывается отдельно для каждого направления по нодам со всеми успешными замерами.
-- CSV атомарно обновляется после каждой завершённой ноды.
+## Требования и безопасность
 
-## Параметры
+Linux AMD64/ARM64, Bash, curl, Python 3, PyYAML, gzip. При необходимости загрузчик устанавливает системные пакеты apt/dnf (root/sudo). Mihomo загружается только при VPN-тесте из официального MetaCubeX GitHub Release, SHA256 сверяется с digest GitHub. При отсутствии digest загрузка прерывается. Порты 17890/19090 должны быть свободны, слушатели только localhost. Системные службы, маршрутизация и firewall не перенастраиваются. Используйте доверенную полную Mihomo YAML-подписку с inline proxies. Не публикуйте приватные CSV и подписки.
 
-| Параметр | По умолчанию |
-|---|---|
-| --rounds | 3 |
-| --download-mb | 10 |
-| --upload-mb | 20 |
-| --output | fastconnect-speedtest.csv |
-| --proxy-port | 17890 |
-| --api-port | 19090 |
-| --mihomo | временный бинарник при запуске через run.sh |
+DIRECT не исключает уже существующий системный VPN или прозрачный прокси. Измерения через Cloudflare зависят от маршрута, нагрузки и размера передачи; частичный успешный Download от 1 MB учитывается как в v0.2. Номинальный трафик Full — 90 MB на ноду и baseline без накладных расходов.
 
-Пример:
+## Тесты
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/mrslaveg/fastconnect-speedtest/main/run.sh) --rounds 3 --output results.csv
-```
-
-CSV сохраняется в текущем каталоге, существующий файл с тем же именем заменяется. Содержит имена нод, скорости в Мбит/с, число успешных замеров, ошибки и проценты от медианы парка. Ctrl+C сохраняет завершённые ноды.
-
-## Особенности и ограничения
-
-Mihomo запускается отдельным процессом с временной конфигурацией и локальными портами. Системные службы, маршрутизация и firewall не перенастраиваются. Порты должны быть свободны; при необходимости укажите другие. Временные файлы удаляются при штатном завершении. Не публикуйте собственную подписку или CSV с конфиденциальными именами нод.
-
-DIRECT означает отсутствие явно заданного прокси в curl; уже существующий системный VPN или прозрачный прокси может влиять на baseline. Результаты зависят от расположения VPS, маршрута, нагрузки и Cloudflare. Это сравнительный тест, а не гарантированная максимальная пропускная способность. Номинальный расход трафика — около 90 MB на ноду и baseline при трёх раундах, без учёта накладных расходов.
-
-## Ручной запуск
-
-При установленном Mihomo, Python 3, curl и PyYAML:
-
-```bash
-python3 speedtest.py --mihomo /path/to/mihomo --rounds 3
+python3 -m unittest -v test_speedtest.py
+bash -n run.sh mihomo.sh
 ```
