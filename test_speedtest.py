@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import zipfile
+import types
 from unittest.mock import patch
 from email.message import Message
 from urllib.error import HTTPError
@@ -97,7 +98,7 @@ class SpeedTestTests(unittest.TestCase):
             {"remarks":"EU-2","outbounds":[{"protocol":"trojan","tag":"proxy","settings":{"servers":[{"address":"b.invalid","port":443,"password":"secret-b"}]}}]},
         ]
         data=s.parse_subscription(json.dumps(configs).encode(),"xray","application/json")
-        self.assertEqual(data["nodes"],["RU-1","EU-2"])
+        self.assertEqual(data["nodes"],["EU-2","RU-1"])
         self.assertEqual(data["diagnostics"]["configuration_count"],2)
         self.assertEqual(data["diagnostics"]["outbound_count"],3)
         self.assertEqual(data["configurations"]["RU-1"]["dns"],{"servers":["1.1.1.1"]})
@@ -126,7 +127,7 @@ class SpeedTestTests(unittest.TestCase):
         body=b"vless://11111111-2222-3333-4444-555555555555@a.invalid:443?security=reality&type=raw#RU-1\ntrojan://password@b.invalid:443?security=tls#EU-2\n"
         data=s.parse_subscription(body,"xray","text/plain")
         self.assertEqual(data["format"],"xray-share-uri-list")
-        self.assertEqual(data["nodes"],["RU-1","EU-2"])
+        self.assertEqual(data["nodes"],["EU-2","RU-1"])
 
     def test_vless_reality_raw_transport_and_encryption_options(self):
         uri="vless://11111111-2222-3333-4444-555555555555@host.invalid:443?security=reality&sni=cover.invalid&fp=chrome&pbk=public&sid=01&type=raw&headerType=http&host=front.invalid&path=%2Fraw&flow=xtls-rprx-vision&encryption=none&packetEncoding=xudp#RAW"
@@ -205,14 +206,27 @@ class SpeedTestTests(unittest.TestCase):
         self.assertIn("fastest (fallback)",memberships["eu-node-01"])
         self.assertEqual(len(data["nodes"]),15)
         self.assertEqual(data["diagnostics"]["proxy_outbound_count"],15)
-        self.assertTrue(all("Самый быстрый" in name and "eu-node-" in name for name in data["nodes"]))
+        self.assertTrue(all("node-" in name and "Самый быстрый" not in name for name in data["nodes"]))
         self.assertEqual(len({name for name in data["nodes"]}),15)
+        self.assertTrue(all(data["node_metadata"][name]["server_address"] in name for name in data["nodes"]))
+        self.assertTrue(all(data["node_metadata"][name]["profile"]=="🇪🇺Самый быстрый 🚀" for name in data["nodes"]))
+        self.assertTrue(all(data["node_metadata"][name]["outbound_tag"].startswith("eu-node-") for name in data["nodes"]))
+        self.assertTrue(all(data["node_metadata"][name]["protocol"]=="vless" for name in data["nodes"]))
+        self.assertTrue(all(data["node_metadata"][name]["security"]=="reality" for name in data["nodes"]))
         for name,cfg in data["configurations"].items():
             isolated=s.isolate_xray_config(cfg,17890)
             self.assertEqual(len(isolated["outbounds"]),1)
-            self.assertEqual(isolated["outbounds"][0]["settings"]["vnext"][0]["address"],f"node-{int(name.rsplit('-',1)[1]):d}.example")
+            self.assertEqual(isolated["outbounds"][0]["settings"]["vnext"][0]["address"],name)
             self.assertNotIn("observatory",isolated)
             self.assertNotIn("burstObservatory",isolated)
+
+    def test_xray_connection_ids_ignore_outbound_order_and_tag_changes(self):
+        original=[vless_outbound("All_nodes" if i==1 else f"All_nodes-{i}",f"node-{i}.example",transport="xhttp" if i%3==0 else "raw") for i in range(1,16)]
+        first={meta["server_address"]:meta["connection_id"] for meta in s._configs_to_xray([{"remarks":"Fastest","outbounds":original,"routing":{"balancers":[{"tag":"lb","selector":["All_nodes"],"strategy":{"type":"leastPing"}}]}}])["node_metadata"].values() for _ in [0]}
+        shuffled=[dict(outbound,tag=f"pool-{(i*7)%15:02d}") for i,outbound in enumerate(reversed(original))]
+        second={meta["server_address"]:meta["connection_id"] for meta in s._configs_to_xray([{"remarks":"Fastest","outbounds":shuffled,"routing":{"balancers":[{"tag":"renamed","selector":["pool-"],"strategy":{"type":"leastPing"}}]}}])["node_metadata"].values() for _ in [0]}
+        self.assertEqual(first,second)
+        self.assertEqual(len(set(first.values())),15)
 
     def test_xray_deduplicates_same_connection_but_keeps_distinct_transports(self):
         one=vless_outbound("node-a","same.invalid","raw")
@@ -220,7 +234,59 @@ class SpeedTestTests(unittest.TestCase):
         alternate=vless_outbound("node-c","same.invalid","xhttp")
         data=s.parse_subscription(json.dumps([{"remarks":"A","outbounds":[one,duplicate,alternate]}]).encode(),"xray")
         self.assertEqual(len(data["nodes"]),2)
-        self.assertEqual(data["nodes"],["A — node-a","A — node-c"])
+        self.assertEqual(len(data["nodes"]),2)
+        self.assertEqual({meta["transport"] for meta in data["node_metadata"].values()},{"tcp","xhttp"})
+
+    def test_xray_duplicate_prefers_individual_profile_name_over_balancer(self):
+        group_config={"remarks":"🇪🇺Самый быстрый 🚀","outbounds":[vless_outbound("All_nodes","edge.example"),vless_outbound("All_nodes-2","other.example")],"routing":{"balancers":[{"tag":"fastest","selector":["All_nodes"]}]}}
+        individual_config={"remarks":"🇫🇮 Helsinki 1","outbounds":[vless_outbound("proxy","edge.example")]}
+        data=s.parse_subscription(json.dumps([group_config,individual_config]).encode(),"xray")
+        self.assertIn("🇫🇮 Helsinki 1",data["nodes"])
+        self.assertNotIn("edge.example",data["nodes"])
+        self.assertEqual(data["node_metadata"]["🇫🇮 Helsinki 1"]["profile"],"🇫🇮 Helsinki 1")
+        self.assertEqual(data["node_metadata"]["🇫🇮 Helsinki 1"]["outbound_tag"],"proxy")
+
+    def test_xray_report_contains_safe_connection_identity_fields(self):
+        parsed=s._configs_to_xray([{"remarks":"🇫🇮 Helsinki 1","outbounds":[vless_outbound("proxy","edge.example")] }])
+        class FakeProcess:
+            def poll(self): return None
+            def terminate(self): pass
+            def wait(self,timeout=None): return 0
+            def kill(self): pass
+        with tempfile.TemporaryDirectory() as d:
+            output=pathlib.Path(d)/"report.csv"
+            args=argparse.Namespace(**s.DEFAULTS,output=str(output),proxy_port=17890,api_port=19090,no_baseline=True,core="xray",xray=None,xray_version="latest")
+            run_result=types.SimpleNamespace(returncode=0,stdout="Xray test version\n",stderr="")
+            with patch.object(s.shutil,"which",return_value="/usr/bin/curl"), patch.object(s,"get_xray",return_value="/fake/xray"), patch.object(s.subprocess,"run",return_value=run_result), patch.object(s.subprocess,"Popen",return_value=FakeProcess()), patch.object(s.socket,"socket") as sock, patch.object(s.socket,"create_connection",return_value=contextlib.nullcontext()), patch.object(s,"bench",return_value=(100.0,12.0,"")):
+                sock.return_value.__enter__.return_value.bind.return_value=None
+                rows=s.benchmark(args,parsed)
+            self.assertEqual(rows[0]["server_address"],"edge.example")
+            self.assertEqual(rows[0]["server_port"],443)
+            self.assertEqual(rows[0]["protocol"],"vless")
+            self.assertEqual(rows[0]["transport"],"tcp")
+            self.assertEqual(rows[0]["security"],"reality")
+            self.assertRegex(rows[0]["connection_id"],r"^fc-[0-9a-f]{20}$")
+            with output.open(encoding="utf-8-sig",newline="") as handle:
+                report=next(csv.DictReader(handle))
+            self.assertEqual(report["outbound_tag"],"proxy")
+            self.assertNotIn("uuid",report)
+            self.assertNotIn("publicKey",report)
+
+    def test_mihomo_identity_is_stable_across_name_and_subscription_order(self):
+        one={"name":"EU-A","type":"vless","server":"edge.example","port":443,"network":"ws","ws-opts":{"path":"/api","headers":{"Host":"cover.example"}},"tls":{"servername":"cover.example","reality-opts":{"public-key":"public","short-id":"01"}}}
+        two={"name":"EU-B","type":"vless","server":"other.example","port":8443,"network":"grpc","grpc-opts":{"grpc-service-name":"tunnel"},"tls":True,"servername":"grpc.example"}
+        first=s.parse_subscription(__import__("yaml").safe_dump({"proxies":[one,two]},allow_unicode=True,sort_keys=False).encode(),"mihomo")
+        renamed=[dict(two,name="node-other"),dict(one,name="node-edge")]
+        second=s.parse_subscription(__import__("yaml").safe_dump({"proxies":renamed},allow_unicode=True,sort_keys=False).encode(),"mihomo")
+        a={m["server_address"]:m["connection_id"] for m in (s.mihomo_connection_metadata(p) for p in first)}
+        b={m["server_address"]:m["connection_id"] for m in (s.mihomo_connection_metadata(p) for p in second)}
+        self.assertEqual(a,b)
+        self.assertEqual({m["protocol"] for m in (s.mihomo_connection_metadata(p) for p in first)},{"vless"})
+        self.assertIn("server_address",s.FIELDS); self.assertIn("connection_id",s.FIELDS)
+        xray=vless_outbound("All_nodes","edge.example")
+        xray["streamSettings"]["realitySettings"].update({"serverName":"cover.example","fingerprint":"chrome","publicKey":"public","shortId":"01"})
+        mihomo={"name":"node-display-name","type":"vless","server":"edge.example","port":443,"network":"tcp","tls":{"servername":"cover.example","client-fingerprint":"chrome","reality-opts":{"public-key":"public","short-id":"01"}}}
+        self.assertEqual(s.xray_connection_metadata(xray)["connection_id"],s.mihomo_connection_metadata(mihomo)["connection_id"])
 
     def test_parse_failure_includes_reason_without_body_secrets(self):
         secret="11111111-2222-3333-4444-555555555555"

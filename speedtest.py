@@ -29,7 +29,7 @@ CLEAN_ENV = {k:v for k,v in os.environ.items() if k.lower() not in ("http_proxy"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 DEFAULTS = dict(rounds=3, download_mb=50, upload_mb=50, timeout=30)
 HOST = re.sub(r"[^a-zA-Z0-9._-]", "_", socket.gethostname())
-FIELDS = ["node","download_mbps","upload_mbps","down_ok","up_ok","down_failed","up_failed","errors","download_pct_median","upload_pct_median","speedtest_version","core","core_version","timestamp_utc","host","architecture","rounds","download_mb","upload_mb","timeout","health","median_method"]
+FIELDS = ["node","profile","outbound_tag","server_address","server_port","protocol","transport","security","connection_id","download_mbps","upload_mbps","down_ok","up_ok","down_failed","up_failed","errors","download_pct_median","upload_pct_median","speedtest_version","core","core_version","timestamp_utc","host","architecture","rounds","download_mb","upload_mb","timeout","health","median_method"]
 
 def device_hwid(explicit=None):
     """Return a stable, app-scoped random identifier; never read machine-id."""
@@ -169,6 +169,100 @@ URI_SCHEMES=("vless","vmess","trojan","ss")
 DIRECT_PROTOCOLS={"freedom","blackhole","dns","loopback"}
 SERVER_PROTOCOLS={"vless","vmess","trojan","shadowsocks","socks","http","wireguard"}
 
+def _connection_id(address, port, protocol, transport, security, options=None):
+    # This descriptor intentionally excludes credentials and display tags. The
+    # digest remains stable across subscription ordering, tag suffix changes,
+    # and different client UUIDs while distinguishing transport variants.
+    host=str(address or "").strip().lower().rstrip(".")
+    transport=str(transport or "tcp").lower()
+    if transport=="raw": transport="tcp"
+    descriptor={"address":host,"port":port,"protocol":str(protocol or "").lower(),"transport":transport,"security":str(security or "none").lower(),"options":options or {}}
+    payload=json.dumps(descriptor,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+    return "fc-"+hashlib.sha256(payload).hexdigest()[:20]
+
+def xray_connection_metadata(outbound, profile=""):
+    protocol=str(outbound.get("protocol","")).lower()
+    settings=outbound.get("settings",{})
+    if protocol in ("vless","vmess"):
+        endpoints=settings.get("vnext",[]) if isinstance(settings,dict) else []
+    elif protocol=="wireguard":
+        endpoints=settings.get("peers",[]) if isinstance(settings,dict) else []
+    else:
+        endpoints=settings.get("servers",[]) if isinstance(settings,dict) else []
+    endpoint=endpoints[0] if isinstance(endpoints,list) and endpoints and isinstance(endpoints[0],dict) else {}
+    address=endpoint.get("address")
+    port=endpoint.get("port")
+    try: port=int(port)
+    except (TypeError,ValueError): port=""
+    if protocol=="wireguard" and not address:
+        value=str(endpoint.get("endpoint", ""))
+        parsed=urllib.parse.urlsplit("//"+value)
+        address=parsed.hostname
+        port=parsed.port
+    stream=outbound.get("streamSettings",{})
+    stream=stream if isinstance(stream,dict) else {}
+    transport=str(stream.get("network") or "tcp").lower()
+    if transport=="splithttp": transport="xhttp"
+    security=str(stream.get("security") or "none").lower()
+    options={}
+    transport_key={"tcp":"raw","raw":"raw","ws":"ws","grpc":"grpc","xhttp":"xhttp","httpupgrade":"httpupgrade"}.get(transport)
+    transport_settings=stream.get(transport_key+"Settings",{}) if transport_key else {}
+    if isinstance(transport_settings,dict):
+        if transport_key=="ws": options["transport"]={"path":transport_settings.get("path",""),"host":transport_settings.get("headers",{}).get("Host","")}
+        elif transport_key=="grpc": options["transport"]={"serviceName":transport_settings.get("serviceName",""),"multiMode":transport_settings.get("multiMode",False)}
+        elif transport_key=="xhttp": options["transport"]={k:transport_settings[k] for k in ("path","host","mode","extra") if k in transport_settings}
+        elif transport_key=="httpupgrade": options["transport"]={k:transport_settings[k] for k in ("path","host") if k in transport_settings}
+        elif transport_key=="raw":
+            header=transport_settings.get("header",{})
+            if header.get("type") not in (None,"none"):
+                options["transport"]=transport_settings
+    security_key={"tls":"tlsSettings","reality":"realitySettings"}.get(security)
+    if security_key and isinstance(stream.get(security_key),dict):
+        source=stream[security_key]
+        fields=("serverName","fingerprint","alpn","allowInsecure") if security=="tls" else ("serverName","fingerprint","publicKey","shortId","spiderX")
+        options["security"]={key:source[key] for key in fields if key in source and source[key] is not None and source[key]!=""}
+    identity=_connection_id(address,port,protocol,transport,security,options)
+    return {"profile":str(profile or ""),"outbound_tag":str(outbound.get("tag") or ""),"server_address":str(address or ""),"server_port":port if isinstance(port,int) else "","protocol":protocol,"transport":"tcp" if transport=="raw" else transport,"security":security,"connection_id":identity}
+
+def mihomo_connection_metadata(proxy):
+    protocol=str(proxy.get("type","")).lower()
+    protocol={"ss":"shadowsocks"}.get(protocol,protocol)
+    transport=str(proxy.get("network") or "").lower()
+    opts=proxy.get("ws-opts") or proxy.get("grpc-opts") or proxy.get("http-opts") or proxy.get("h2-opts") or proxy.get("httpupgrade-opts") or proxy.get("xhttp-opts") or {}
+    if not transport:
+        transport=next((key.removesuffix("-opts") for key in ("ws-opts","grpc-opts","http-opts","h2-opts","httpupgrade-opts","xhttp-opts") if proxy.get(key)),"tcp")
+    tls=proxy.get("tls")
+    reality=proxy.get("reality-opts") or proxy.get("reality") or (tls.get("reality-opts") if isinstance(tls,dict) else None)
+    security="reality" if reality else "tls" if proxy.get("tls") or proxy.get("servername") or proxy.get("sni") else "none"
+    options={}
+    transport_options={}
+    if transport=="ws":
+        transport_options={"path":opts.get("path","")}
+        headers=opts.get("headers",{})
+        if isinstance(headers,dict): transport_options["host"]=headers.get("Host",headers.get("host",""))
+    elif transport=="grpc": transport_options={"serviceName":opts.get("grpc-service-name",opts.get("service-name",""))}
+    elif transport in ("http","h2","httpupgrade","xhttp"):
+        transport_options={key:opts[key] for key in ("path","host","mode","extra") if key in opts}
+    if transport_options: options["transport"]=transport_options
+    security_options={}
+    if isinstance(tls,dict):
+        for key in ("servername","sni","fingerprint","client-fingerprint","alpn","skip-cert-verify"):
+            if tls.get(key) is not None: security_options[{"servername":"serverName","sni":"serverName","fingerprint":"fingerprint","client-fingerprint":"fingerprint","skip-cert-verify":"allowInsecure"}.get(key,key)]=tls[key]
+    if reality and isinstance(reality,dict):
+        for key in ("public-key","publicKey","short-id","shortId","shortid","server-name","servername","fingerprint","spider-x","spiderX"):
+            if reality.get(key) is not None:
+                normalized={"public-key":"publicKey","short-id":"shortId","shortid":"shortId","server-name":"serverName","servername":"serverName","spider-x":"spiderX"}.get(key,key)
+                security_options[normalized]=reality[key]
+    for key in ("servername","sni","client-fingerprint"):
+        if proxy.get(key): security_options[{"servername":"serverName","sni":"serverName","client-fingerprint":"fingerprint"}[key]]=proxy[key]
+    if security_options: options["security"]=security_options
+    address=proxy.get("server","")
+    port=proxy.get("port","")
+    try: port=int(port)
+    except (TypeError,ValueError): port=""
+    identity=_connection_id(address,port,protocol,transport,security,options)
+    return {"profile":str(proxy.get("_fc_profile") or ""),"outbound_tag":str(proxy.get("name") or ""),"server_address":str(address or ""),"server_port":port if isinstance(port,int) else "","protocol":protocol,"transport":"tcp" if transport in ("raw","tcp") else transport,"security":security,"connection_id":identity}
+
 def _outbound_has_server(outbound):
     """Reject routing/service outbounds and malformed entries without endpoints."""
     protocol=outbound.get("protocol","").lower()
@@ -276,10 +370,8 @@ def diagnostic_line(meta, info):
             f"outbounds={info.get('outbound_count',0)} (proxy={info.get('proxy_outbound_count',0)})")
 
 def _configs_to_xray(configs):
-    named={}
-    seen_connections=set()
+    records={}
     outbound_total=0
-    proxy_total=0
     for index,config in enumerate(configs,1):
         if not isinstance(config,dict):
             raise ValueError(f"Xray JSON: элемент конфигурации {index} имеет тип {type(config).__name__}, ожидался object")
@@ -292,41 +384,53 @@ def _configs_to_xray(configs):
             continue
         memberships=xray_balancer_memberships(config,candidates)
         profile=terminal(config.get("remarks","")).strip()[:70]
+        routing=config.get("routing",{})
+        has_balancers=bool(routing.get("balancers")) if isinstance(routing,dict) else False
         for candidate_index,outbound in enumerate(candidates,1):
-            # Tags identify the individual server, while profile remarks often
-            # identify only a selector such as "Fastest". Keep both when a
-            # profile exposes several real outbounds.
             tag=terminal(outbound.get("tag","")).strip()
-            group=memberships.get(outbound.get("tag"),[])
-            if profile and len(candidates)>1:
-                name=f"{profile} — {tag or 'node '+str(candidate_index)}"
+            balancer_memberships=memberships.get(outbound.get("tag"),[])
+            metadata=xray_connection_metadata(outbound,profile)
+            metadata["balancers"]=balancer_memberships
+            address=metadata["server_address"]
+            custom_name=outbound.get("name") or outbound.get("remarks") or outbound.get("nodeName")
+            if custom_name:
+                candidate_name=terminal(custom_name).strip()
+                rank=3
+            elif balancer_memberships or (len(candidates)>1 and not has_balancers):
+                candidate_name=address or tag or f"Xray node {index}-{candidate_index}"
+                rank=1 if address else 0
+            elif has_balancers:
+                candidate_name=tag or address or f"Xray node {index}-{candidate_index}"
+                rank=2 if tag else 1 if address else 0
+            elif profile:
+                candidate_name=profile
+                rank=2
             else:
-                name=profile or tag or f"Xray node {index}-{candidate_index}"
-            if group and len(candidates)>1 and not profile:
-                name=f"{name} [{', '.join(group[:2])}]"
-            name=terminal(name).strip()[:100] or f"Xray node {index}-{candidate_index}"
-
-            # Outbound tags are labels, not connection parameters. Ignore a
-            # changed tag when identifying exact duplicate connections; all
-            # remaining fields (including transport/security) must match.
-            signature_object=json.loads(json.dumps(outbound))
-            signature_object.pop("tag",None)
-            signature=hashlib.sha256(json.dumps(signature_object,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
-            if signature in seen_connections:
-                continue
-            seen_connections.add(signature)
-            proxy_total+=1
+                candidate_name=tag or address or f"Xray node {index}-{candidate_index}"
+                rank=2 if tag else 1 if address else 0
+            metadata["display_name"]=candidate_name[:100]
+            metadata["display_rank"]=rank
             node_config=json.loads(json.dumps(config))
-            node_config["remarks"]=name
+            node_config["remarks"]=candidate_name
             node_config["outbounds"]=[json.loads(json.dumps(outbound))]
-            original=name
-            suffix=2
-            while name in named:
-                name=f"{original} ({suffix})"; suffix+=1
-            named[name]=node_config
-    if not named:
+            previous=records.get(metadata["connection_id"])
+            sort_key=(candidate_name.casefold(),metadata["profile"].casefold(),metadata["outbound_tag"].casefold())
+            if previous is None or rank>previous["rank"] or (rank==previous["rank"] and sort_key<previous["sort_key"]):
+                records[metadata["connection_id"]]={"metadata":metadata,"config":node_config,"rank":rank,"sort_key":sort_key}
+    if not records:
         raise ValueError("XRAY_JSON не содержит конфигураций")
-    return {"format":"xray-json","configurations":named,"nodes":list(named),"diagnostics":{"configuration_count":len(configs),"outbound_count":outbound_total,"proxy_outbound_count":proxy_total}}
+    named={}
+    node_metadata={}
+    for connection_id,record in sorted(records.items(),key=lambda item:(item[1]["metadata"]["display_name"].casefold(),item[0])):
+        metadata=record["metadata"]
+        name=metadata["display_name"] or connection_id
+        if name in named:
+            name=f"{name} [{connection_id[-6:]}]"
+        metadata["display_name"]=name
+        record["config"]["remarks"]=name
+        named[name]=record["config"]
+        node_metadata[name]={key:value for key,value in metadata.items() if key not in ("display_rank","display_name","balancers")}
+    return {"format":"xray-json","configurations":named,"nodes":list(named),"node_metadata":node_metadata,"diagnostics":{"configuration_count":len(configs),"outbound_count":outbound_total,"proxy_outbound_count":len(records)}}
 
 def isolate_xray_config(source, proxy_port):
     """Keep the chosen outbound and use only host DNS for the isolated speed test."""
@@ -386,9 +490,25 @@ def parse_subscription(raw, core, content_type="unknown"):
             raise ValueError(f"ошибка YAML ({where}, {type(e).__name__})") from None
         if not isinstance(config,dict): raise ValueError(f"корневой элемент Mihomo YAML имеет тип {type(config).__name__}, ожидался object")
         if not isinstance(config.get("proxies"),list): raise ValueError("Mihomo YAML: отсутствует массив proxies")
-        proxies=[x for x in config["proxies"] if isinstance(x,dict) and isinstance(x.get("name"),str) and x.get("type") not in ("direct","reject","pass","compatible","select","url-test","fallback","load-balance","relay")]
+        proxies=[x for x in config["proxies"] if isinstance(x,dict) and isinstance(x.get("name"),str) and isinstance(x.get("server"),str) and x.get("server") and str(x.get("port","")).isdigit() and 1<=int(x["port"])<=65535 and x.get("type") not in ("direct","reject","pass","compatible","select","url-test","fallback","load-balance","relay")]
         if not proxies: raise ValueError("Mihomo YAML: массив proxies не содержит отдельных proxy outbound")
-        return proxies
+        profile=config.get("profile-name","") if isinstance(config.get("profile-name", ""),str) else ""
+        unique={}
+        for proxy in proxies:
+            metadata=mihomo_connection_metadata(proxy)
+            metadata["profile"]=profile
+            identity=metadata["connection_id"]
+            name=proxy["name"].strip()
+            rank=0 if re.fullmatch(r"(?i)(all_nodes(?:-\d+)?|proxy(?:-\d+)?)",name) else 2
+            old=unique.get(identity)
+            if old is None or rank>old[0] or (rank==old[0] and name.casefold()<old[1]["name"].casefold()):
+                unique[identity]=(rank,proxy)
+        normalized=[]
+        for _,proxy in sorted(unique.values(),key=lambda entry:(entry[1]["name"].casefold(),mihomo_connection_metadata(entry[1])["connection_id"])):
+            item=json.loads(json.dumps(proxy))
+            item["_fc_profile"]=profile
+            normalized.append(item)
+        return normalized
     json_error=None
     json_parsed=False
     try:
@@ -584,6 +704,7 @@ def benchmark(a, proxies=None, selected=None):
     core_version="DIRECT"
     xray_base=None
     xray_configurations=None
+    node_metadata={}
     if proxies is None:
         names=[]
     elif getattr(a,"core","mihomo")=="xray":
@@ -591,8 +712,13 @@ def benchmark(a, proxies=None, selected=None):
             raise ValueError("Xray требует распознанную XRAY_JSON или share URI подписку")
         xray_configurations=proxies.get("configurations")
         xray_base=proxies.get("config")
+        node_metadata=proxies.get("node_metadata",{})
         names=[n for n in proxies["nodes"] if selected is None or n in selected]
     else:
+        for proxy_config in proxies:
+            metadata=mihomo_connection_metadata(proxy_config)
+            metadata["profile"]=str(proxy_config.get("_fc_profile") or "")
+            node_metadata[proxy_config["name"]]=metadata
         names=[x["name"] for x in proxies if selected is None or x["name"] in selected]
     if proxies is not None and not names:
         raise ValueError("Нет подходящих нод")
@@ -638,7 +764,8 @@ def benchmark(a, proxies=None, selected=None):
                         req=urllib.request.Request(f"http://127.0.0.1:{a.api_port}"+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+secret,"Content-Type":"application/json"},method="GET" if data is None else "PUT")
                         with OPENER.open(req,timeout=10) as r:
                             return json.loads(r.read() or b"null")
-                    cfg={"mixed-port":a.proxy_port,"allow-lan":False,"bind-address":"127.0.0.1","mode":"rule","log-level":"warning","external-controller":f"127.0.0.1:{a.api_port}","secret":secret,"ipv6":False,"proxies":proxies,"proxy-groups":[{"name":group,"type":"select","proxies":[n for n in names if not str(n).startswith("DIRECT")]}],"rules":["MATCH,"+group]}
+                    safe_proxies=[{key:value for key,value in item.items() if not key.startswith("_fc_")} for item in proxies]
+                    cfg={"mixed-port":a.proxy_port,"allow-lan":False,"bind-address":"127.0.0.1","mode":"rule","log-level":"warning","external-controller":f"127.0.0.1:{a.api_port}","secret":secret,"ipv6":False,"proxies":safe_proxies,"proxy-groups":[{"name":group,"type":"select","proxies":[n for n in names if not str(n).startswith("DIRECT")]}],"rules":["MATCH,"+group]}
                     (d/"config.yaml").write_text(yaml.safe_dump(cfg,allow_unicode=True))
                     exe=get_mihomo(a)
                     log=(d/"mihomo.log").open("w+")
@@ -707,6 +834,7 @@ def benchmark(a, proxies=None, selected=None):
                         save()
                 ok=len(ds)+len(us)
                 row=dict(node=name,download_mbps=med(ds),upload_mbps=med(us),down_ok=len(ds),up_ok=len(us),down_failed=a.rounds-len(ds),up_failed=a.rounds-len(us),errors="; ".join(errors),health="полностью доступна" if len(ds)==a.rounds and len(us)==a.rounds else "частично доступна" if ok else "недоступна",median_method="медиана успешных раундов; fleet median только для нод с полным набором")
+                row.update({key:node_metadata.get(name,{}).get(key,"") for key in ("profile","outbound_tag","server_address","server_port","protocol","transport","security","connection_id")})
                 row.update(dict(speedtest_version=VERSION,core=getattr(a,"core","mihomo") if proxies is not None else "DIRECT",core_version=version if proxies is not None else "не запускалось",timestamp_utc=datetime.now(timezone.utc).isoformat(),host=HOST,architecture=platform.machine(),rounds=a.rounds,download_mb=a.download_mb,upload_mb=a.upload_mb,timeout=a.timeout))
                 rows.append(row)
                 save()
