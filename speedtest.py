@@ -167,13 +167,50 @@ def xray_share_uri(line):
 
 URI_SCHEMES=("vless","vmess","trojan","ss")
 DIRECT_PROTOCOLS={"freedom","blackhole","dns","loopback"}
+SERVER_PROTOCOLS={"vless","vmess","trojan","shadowsocks","socks","http","wireguard"}
+
+def _outbound_has_server(outbound):
+    """Reject routing/service outbounds and malformed entries without endpoints."""
+    protocol=outbound.get("protocol","").lower()
+    settings=outbound.get("settings")
+    if protocol not in SERVER_PROTOCOLS or not isinstance(settings,dict):
+        return False
+    if protocol in ("vless","vmess"):
+        entries=settings.get("vnext")
+    elif protocol=="wireguard":
+        entries=settings.get("peers")
+        return isinstance(entries,list) and any(isinstance(p,dict) and p.get("endpoint") for p in entries)
+    else:
+        entries=settings.get("servers")
+    if not isinstance(entries,list) or not entries:
+        return False
+    return any(isinstance(item,dict) and isinstance(item.get("address"),str) and item.get("address") and isinstance(item.get("port"),int) and 1<=item["port"]<=65535 for item in entries)
 
 def proxy_outbounds(config):
     outbounds=config.get("outbounds") if isinstance(config,dict) else None
     if not isinstance(outbounds,list): return []
-    usable=[o for o in outbounds if isinstance(o,dict) and isinstance(o.get("protocol"),str) and o["protocol"].lower() not in DIRECT_PROTOCOLS]
-    preferred=[o for o in usable if o.get("tag")=="proxy"]
-    return preferred[:1] or usable[:1]
+    return [o for o in outbounds if isinstance(o,dict) and isinstance(o.get("protocol"),str) and _outbound_has_server(o)]
+
+def xray_balancer_memberships(config, candidates=None):
+    """Map server outbound tags to balancer tags using Xray prefix selectors."""
+    candidates=proxy_outbounds(config) if candidates is None else candidates
+    tags={o.get("tag") for o in candidates if isinstance(o.get("tag"),str)}
+    routing=config.get("routing",{}) if isinstance(config,dict) else {}
+    balancers=routing.get("balancers",[]) if isinstance(routing,dict) else []
+    memberships={tag:[] for tag in tags}
+    if not isinstance(balancers,list): return memberships
+    for balancer in balancers:
+        if not isinstance(balancer,dict): continue
+        name=balancer.get("tag")
+        selectors=balancer.get("selector",[])
+        if not isinstance(selectors,list): continue
+        for tag in tags:
+            if any(isinstance(prefix,str) and prefix and tag.startswith(prefix) for prefix in selectors):
+                memberships[tag].append(name if isinstance(name,str) and name else "балансировщик")
+        fallback=balancer.get("fallbackTag")
+        if isinstance(fallback,str) and fallback in memberships:
+            memberships[fallback].append((name if isinstance(name,str) and name else "балансировщик")+" (fallback)")
+    return memberships
 
 def _decoded_uri_lines(text):
     lines=[line.strip() for line in text.splitlines() if line.strip()]
@@ -240,6 +277,7 @@ def diagnostic_line(meta, info):
 
 def _configs_to_xray(configs):
     named={}
+    seen_connections=set()
     outbound_total=0
     proxy_total=0
     for index,config in enumerate(configs,1):
@@ -251,16 +289,41 @@ def _configs_to_xray(configs):
         outbound_total+=len(outbounds)
         candidates=proxy_outbounds(config)
         if not candidates:
-            raise ValueError(f"Xray JSON: конфигурация {index} не содержит proxy outbound")
-        proxy_total+=len(candidates)
-        selected=candidates[0]
-        name=config.get("remarks") or selected.get("tag") or f"Xray node {index}"
-        name=terminal(name).strip()[:100] or f"Xray node {index}"
-        original=name
-        suffix=2
-        while name in named:
-            name=f"{original} ({suffix})"; suffix+=1
-        named[name]=config
+            continue
+        memberships=xray_balancer_memberships(config,candidates)
+        profile=terminal(config.get("remarks","")).strip()[:70]
+        for candidate_index,outbound in enumerate(candidates,1):
+            # Tags identify the individual server, while profile remarks often
+            # identify only a selector such as "Fastest". Keep both when a
+            # profile exposes several real outbounds.
+            tag=terminal(outbound.get("tag","")).strip()
+            group=memberships.get(outbound.get("tag"),[])
+            if profile and len(candidates)>1:
+                name=f"{profile} — {tag or 'node '+str(candidate_index)}"
+            else:
+                name=profile or tag or f"Xray node {index}-{candidate_index}"
+            if group and len(candidates)>1 and not profile:
+                name=f"{name} [{', '.join(group[:2])}]"
+            name=terminal(name).strip()[:100] or f"Xray node {index}-{candidate_index}"
+
+            # Outbound tags are labels, not connection parameters. Ignore a
+            # changed tag when identifying exact duplicate connections; all
+            # remaining fields (including transport/security) must match.
+            signature_object=json.loads(json.dumps(outbound))
+            signature_object.pop("tag",None)
+            signature=hashlib.sha256(json.dumps(signature_object,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
+            if signature in seen_connections:
+                continue
+            seen_connections.add(signature)
+            proxy_total+=1
+            node_config=json.loads(json.dumps(config))
+            node_config["remarks"]=name
+            node_config["outbounds"]=[json.loads(json.dumps(outbound))]
+            original=name
+            suffix=2
+            while name in named:
+                name=f"{original} ({suffix})"; suffix+=1
+            named[name]=node_config
     if not named:
         raise ValueError("XRAY_JSON не содержит конфигураций")
     return {"format":"xray-json","configurations":named,"nodes":list(named),"diagnostics":{"configuration_count":len(configs),"outbound_count":outbound_total,"proxy_outbound_count":proxy_total}}

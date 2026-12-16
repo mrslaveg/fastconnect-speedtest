@@ -17,6 +17,10 @@ from email.message import Message
 from urllib.error import HTTPError
 import speedtest as s
 
+def vless_outbound(tag, address, transport="raw"):
+    outbound={"protocol":"vless","tag":tag,"settings":{"vnext":[{"address":address,"port":443,"users":[{"id":"uuid-test","encryption":"none"}]}]},"streamSettings":{"network":transport,"security":"reality","realitySettings":{"serverName":"cover.invalid","publicKey":"public-test","shortId":"01"}}}
+    return outbound
+
 class SpeedTestTests(unittest.TestCase):
     def test_selection_default_all(self):
         nodes=[{"name":"A"},{"name":"B"}]
@@ -62,7 +66,7 @@ class SpeedTestTests(unittest.TestCase):
             self.assertEqual((pathlib.Path(d)/".local/share/fastconnect-speedtest/device-id").stat().st_mode & 0o777,0o600)
 
     def test_xray_json_subscription(self):
-        data=s.parse_subscription(b'{"outbounds":[{"protocol":"vless","tag":"DE"},{"protocol":"freedom","tag":"direct"}]}',"xray")
+        data=s.parse_subscription(json.dumps({"outbounds":[vless_outbound("DE","de.invalid"),{"protocol":"freedom","tag":"direct"}]}).encode(),"xray")
         self.assertEqual(data["nodes"],["DE"])
         self.assertEqual(data["diagnostics"],{"configuration_count":1,"outbound_count":2,"proxy_outbound_count":1})
 
@@ -89,7 +93,7 @@ class SpeedTestTests(unittest.TestCase):
 
     def test_xray_json_array_of_complete_configs(self):
         configs=[
-            {"remarks":"RU-1","outbounds":[{"protocol":"vless","tag":"proxy","settings":{"vnext":[{"address":"a.invalid","port":443,"users":[{"id":"uuid-a","encryption":"none"}]}]},"streamSettings":{"network":"raw","security":"reality","realitySettings":{"publicKey":"key-a"}}},{"protocol":"freedom","tag":"direct"}],"dns":{"servers":["1.1.1.1"]}},
+            {"remarks":"RU-1","outbounds":[vless_outbound("proxy","a.invalid"),{"protocol":"freedom","tag":"direct"}],"dns":{"servers":["1.1.1.1"]}},
             {"remarks":"EU-2","outbounds":[{"protocol":"trojan","tag":"proxy","settings":{"servers":[{"address":"b.invalid","port":443,"password":"secret-b"}]}}]},
         ]
         data=s.parse_subscription(json.dumps(configs).encode(),"xray","application/json")
@@ -99,7 +103,7 @@ class SpeedTestTests(unittest.TestCase):
         self.assertEqual(data["configurations"]["RU-1"]["dns"],{"servers":["1.1.1.1"]})
 
     def test_selected_xray_config_is_loopback_only_and_fail_closed(self):
-        configs=[{"remarks":"RU-1","api":{"tag":"api","services":["StatsService"]},"observatory":{"subjectSelector":["proxy"]},"outbounds":[{"protocol":"vless","tag":"proxy"},{"protocol":"freedom","tag":"direct"}],"dns":{"queryStrategy":"UseIPv4"}}]
+        configs=[{"remarks":"RU-1","api":{"tag":"api","services":["StatsService"]},"observatory":{"subjectSelector":["proxy"]},"outbounds":[vless_outbound("proxy","a.invalid"),{"protocol":"freedom","tag":"direct"}],"dns":{"queryStrategy":"UseIPv4"}}]
         data=s.parse_subscription(json.dumps(configs).encode(),"xray")
         isolated=s.isolate_xray_config(data["configurations"]["RU-1"],17890)
         self.assertEqual(len(isolated["outbounds"]),1)
@@ -175,14 +179,14 @@ class SpeedTestTests(unittest.TestCase):
         self.assertTrue(any(k.lower()=="user-agent" and v=="SSClash" for k,v in opened.call_args.args[0].header_items()))
 
     def test_parse_diagnostic_reports_format_counts_without_payload(self):
-        raw=json.dumps([{"remarks":"visible-node","outbounds":[{"protocol":"vless","tag":"proxy","settings":{"uuid":"do-not-show"}}]}]).encode()
+        raw=json.dumps([{"remarks":"visible-node","outbounds":[vless_outbound("proxy","node.invalid")] }]).encode()
         info=s.response_diagnostics(raw,"xray","application/json")
         line=s.diagnostic_line({"http_status":200,"content_type":"application/json","size_bytes":len(raw)},info)
         self.assertIn("HTTP 200",line); self.assertIn("root=array",line); self.assertIn("configs=1",line); self.assertIn("outbounds=1",line)
         self.assertNotIn("visible-node",line); self.assertNotIn("do-not-show",line)
 
     def test_load_nodes_prints_safe_response_diagnostic(self):
-        raw=json.dumps([{"remarks":"FastConnect RU","outbounds":[{"protocol":"vless","tag":"proxy","settings":{"id":"not-for-output"}}]}]).encode()
+        raw=json.dumps([{"remarks":"FastConnect RU","outbounds":[vless_outbound("proxy","node.invalid")] }]).encode()
         meta={"http_status":200,"content_type":"application/json","size_bytes":len(raw),"headers":{}}
         output=io.StringIO()
         with patch.object(s,"fetch_subscription",return_value=(raw,meta)), contextlib.redirect_stdout(output):
@@ -191,6 +195,32 @@ class SpeedTestTests(unittest.TestCase):
         self.assertIn("HTTP 200",line); self.assertIn("Content-Type=application/json",line); self.assertIn("root=array",line)
         self.assertNotIn("hidden.invalid",line); self.assertNotIn("not-for-output",line)
         self.assertEqual(data["nodes"],["FastConnect RU"])
+
+    def test_xray_balancer_expands_fifteen_servers(self):
+        servers=[vless_outbound(f"eu-node-{i:02d}",f"node-{i}.example",transport="raw" if i%2 else "xhttp") for i in range(1,16)]
+        config={"remarks":"🇪🇺Самый быстрый 🚀","outbounds":servers+[{"protocol":"freedom","tag":"DIRECT"},{"protocol":"blackhole","tag":"BLOCK"},{"protocol":"dns","tag":"DNS"},{"protocol":"selector","tag":"служебный selector","settings":{"outbounds":["eu-node-"]}}],"routing":{"balancers":[{"tag":"fastest","selector":["eu-node-"],"fallbackTag":"eu-node-01","strategy":{"type":"leastPing"}}]},"observatory":{"subjectSelector":["eu-node-"]},"burstObservatory":{"subjectSelector":["eu-node-"]}}
+        data=s.parse_subscription(json.dumps([config]).encode(),"xray")
+        memberships=s.xray_balancer_memberships(config,servers)
+        self.assertTrue(all("fastest" in memberships[f"eu-node-{i:02d}"] for i in range(1,16)))
+        self.assertIn("fastest (fallback)",memberships["eu-node-01"])
+        self.assertEqual(len(data["nodes"]),15)
+        self.assertEqual(data["diagnostics"]["proxy_outbound_count"],15)
+        self.assertTrue(all("Самый быстрый" in name and "eu-node-" in name for name in data["nodes"]))
+        self.assertEqual(len({name for name in data["nodes"]}),15)
+        for name,cfg in data["configurations"].items():
+            isolated=s.isolate_xray_config(cfg,17890)
+            self.assertEqual(len(isolated["outbounds"]),1)
+            self.assertEqual(isolated["outbounds"][0]["settings"]["vnext"][0]["address"],f"node-{int(name.rsplit('-',1)[1]):d}.example")
+            self.assertNotIn("observatory",isolated)
+            self.assertNotIn("burstObservatory",isolated)
+
+    def test_xray_deduplicates_same_connection_but_keeps_distinct_transports(self):
+        one=vless_outbound("node-a","same.invalid","raw")
+        duplicate=vless_outbound("node-b","same.invalid","raw")
+        alternate=vless_outbound("node-c","same.invalid","xhttp")
+        data=s.parse_subscription(json.dumps([{"remarks":"A","outbounds":[one,duplicate,alternate]}]).encode(),"xray")
+        self.assertEqual(len(data["nodes"]),2)
+        self.assertEqual(data["nodes"],["A — node-a","A — node-c"])
 
     def test_parse_failure_includes_reason_without_body_secrets(self):
         secret="11111111-2222-3333-4444-555555555555"
