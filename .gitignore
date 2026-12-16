@@ -1,0 +1,7 @@
+*.csv
+*.csv.tmp
+__pycache__/
+.venv/
+*.yaml
+*.yml
+.env
