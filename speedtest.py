@@ -276,7 +276,32 @@ def isolate_xray_config(source, proxy_port):
     cfg["outbounds"]=[outbound]
     cfg["inbounds"]=[{"tag":"fc-socks","listen":"127.0.0.1","port":proxy_port,"protocol":"socks","settings":{"auth":"noauth","udp":False}}]
     cfg["routing"]={"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":["fc-socks"],"outboundTag":"fc-selected"}]}
+    # These sections may reference the subscription's original inbounds/outbounds.
+    # They are not used by the local speed test and can make Xray refuse to start
+    # after we replace those listeners/routes.
+    for key in ("api","observatory","burstObservatory","remarks"):
+        cfg.pop(key,None)
     return cfg
+
+def sanitize_xray_diagnostic(message, config):
+    """Keep useful Xray startup errors while masking values from the config."""
+    secrets_found=[]
+    sensitive={"id","uuid","password","secret","token","publickey","shortid","spiderx","address","servername","host","flow","encryption"}
+    def walk(value):
+        if isinstance(value,dict):
+            for key,item in value.items():
+                if str(key).replace("_","").lower() in sensitive and isinstance(item,str) and item:
+                    secrets_found.append(item)
+                walk(item)
+        elif isinstance(value,list):
+            for item in value: walk(item)
+    walk(config)
+    result=str(message)
+    for value in sorted(set(secrets_found),key=len,reverse=True):
+        result=result.replace(value,"[redacted]")
+    result=re.sub(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b","[redacted UUID]",result)
+    result=re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b","[redacted IP]",result)
+    return " ".join(result.split())[:600]
 
 def parse_subscription(raw, core, content_type="unknown"):
     """Parse Xray config objects/arrays, share URI lists, or Mihomo YAML."""
@@ -572,14 +597,22 @@ def benchmark(a, proxies=None, selected=None):
                     else:
                         if proc is not None:
                             proc.terminate(); proc.wait(timeout=5); proc=None
+                            if log is not None: log.close(); log=None
                         source=(xray_configurations or {}).get(name) if xray_configurations else xray_base
                         if not isinstance(source,dict): raise RuntimeError("Конфигурация выбранной ноды отсутствует")
                         cfg=isolate_xray_config(source,a.proxy_port)
                         (d/"config.json").write_text(json.dumps(cfg))
+                        check=subprocess.run([exe,"run","-test","-c",str(d/"config.json")],capture_output=True,text=True,env=CLEAN_ENV,timeout=30)
+                        if check.returncode:
+                            reason=sanitize_xray_diagnostic(check.stderr or check.stdout,cfg)
+                            raise RuntimeError("Xray отклонил конфигурацию ноды"+(": "+reason if reason else ""))
                         log=(d/"xray.log").open("w+")
                         proc=subprocess.Popen([exe,"run","-c",str(d/"config.json")],stdout=log,stderr=log,env=CLEAN_ENV)
                         for _ in range(40):
-                            if proc.poll() is not None: raise RuntimeError("Xray завершился; проверьте конфигурацию подписки")
+                            if proc.poll() is not None:
+                                log.flush(); log.seek(0)
+                                reason=sanitize_xray_diagnostic(log.read(),cfg)
+                                raise RuntimeError("Xray завершился при старте"+(": "+reason if reason else "; проверьте конфигурацию подписки"))
                             try:
                                 with socket.create_connection(("127.0.0.1",a.proxy_port),timeout=.25): pass
                                 break

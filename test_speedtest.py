@@ -99,7 +99,7 @@ class SpeedTestTests(unittest.TestCase):
         self.assertEqual(data["configurations"]["RU-1"]["dns"],{"servers":["1.1.1.1"]})
 
     def test_selected_xray_config_is_loopback_only_and_fail_closed(self):
-        configs=[{"remarks":"RU-1","outbounds":[{"protocol":"vless","tag":"proxy"},{"protocol":"freedom","tag":"direct"}],"dns":{"queryStrategy":"UseIPv4"}}]
+        configs=[{"remarks":"RU-1","api":{"tag":"api","services":["StatsService"]},"observatory":{"subjectSelector":["proxy"]},"outbounds":[{"protocol":"vless","tag":"proxy"},{"protocol":"freedom","tag":"direct"}],"dns":{"queryStrategy":"UseIPv4"}}]
         data=s.parse_subscription(json.dumps(configs).encode(),"xray")
         isolated=s.isolate_xray_config(data["configurations"]["RU-1"],17890)
         self.assertEqual(len(isolated["outbounds"]),1)
@@ -107,8 +107,16 @@ class SpeedTestTests(unittest.TestCase):
         self.assertEqual(isolated["inbounds"][0]["listen"],"127.0.0.1")
         self.assertEqual(isolated["routing"]["rules"][0]["outboundTag"],"fc-selected")
         self.assertEqual(isolated["dns"],{"queryStrategy":"UseIPv4"})
+        self.assertNotIn("api",isolated); self.assertNotIn("observatory",isolated); self.assertNotIn("remarks",isolated)
         with self.assertRaisesRegex(ValueError,"отсутствует proxy outbound"):
             s.isolate_xray_config({"outbounds":[{"protocol":"freedom","tag":"direct"}]},17890)
+
+    def test_xray_startup_diagnostic_redacts_config_values(self):
+        config={"outbounds":[{"protocol":"vless","settings":{"id":"12345678-1234-1234-1234-123456789012","password":"secret-password","address":"server.example","publicKey":"keyvalue"}}]}
+        safe=s.sanitize_xray_diagnostic("failed id=12345678-1234-1234-1234-123456789012 host=server.example password=secret-password key=keyvalue",config)
+        self.assertIn("failed",safe)
+        for secret in ("12345678-1234-1234-1234-123456789012","server.example","secret-password","keyvalue"):
+            self.assertNotIn(secret,safe)
 
     def test_plain_share_uri_list(self):
         body=b"vless://11111111-2222-3333-4444-555555555555@a.invalid:443?security=reality&type=raw#RU-1\ntrojan://password@b.invalid:443?security=tls#EU-2\n"
