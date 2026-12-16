@@ -24,7 +24,7 @@ import hashlib
 import uuid
 from datetime import datetime, timezone
 
-VERSION = "0.4.0-dev"
+VERSION = "0.4.0"
 CLEAN_ENV = {k:v for k,v in os.environ.items() if k.lower() not in ("http_proxy","https_proxy","all_proxy","no_proxy","cloudflare_speedtest_token")}
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 DEFAULTS = dict(rounds=3, download_mb=50, upload_mb=50, timeout=30)

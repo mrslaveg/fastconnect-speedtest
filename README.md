@@ -1,14 +1,14 @@
-# FastConnect Speedtest v0.4 (development)
+# FastConnect Speedtest v0.4.0
 
 Интерактивная консольная диагностика нод FastConnect по реальной клиентской подписке Remnawave. Сложные настройки остаются в CLI; обычный сценарий — скрыто ввести URL, выбрать ядро и запустить полный тест.
 
-## Тестовая ветка
+## Запуск
 
 ```bash
-FASTCONNECT_SPEEDTEST_REF=codex/v0.4 bash <(curl -fsSL https://raw.githubusercontent.com/mrslaveg/fastconnect-speedtest/codex/v0.4/run.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/mrslaveg/fastconnect-speedtest/main/run.sh)
 ```
 
-Ветка `codex/v0.4` — тестовая. Не используйте её как стабильный релиз до проверки на реальных подписках.
+Ссылка подписки вводится скрыто. В обычном сценарии достаточно выбрать полный или быстрый тест, ядро (Xray-core по умолчанию или Mihomo) и подтвердить тестирование всех найденных нод.
 
 ## Интерфейс
 
@@ -27,6 +27,8 @@ FASTCONNECT_SPEEDTEST_REF=codex/v0.4 bash <(curl -fsSL https://raw.githubusercon
 Для Remnawave запросы отправляют постоянный случайный HWID приложения из `~/.local/share/fastconnect-speedtest/device-id` (права 0600; каталог 0700), а также `x-device-os`, `x-ver-os`, `x-device-model` и стабильный `User-Agent` для SRH. Исходный machine-id не читается. HWID можно переопределить для диагностики через `--hwid`; `--user-agent` помогает проверить SRH. Ошибки лимита HWID и отказа выдачи показываются без URL подписки. При выключенной HWID-защите сервер может просто игнорировать заголовок.
 
 Xray принимает XRAY_JSON как один config object или массив отдельных Xray конфигураций, обычный список share URI, а также XRAY_BASE64 со ссылками VLESS, VMess, Trojan и Shadowsocks. JSON-конфиги обрабатываются отдельно; на время замера inbound и routing изолируются до выбранного proxy outbound. URI-конвертер сохраняет VLESS encryption/flow, REALITY параметры, RAW header и XHTTP mode/path/host/extra. Mihomo ожидает полный YAML с inline `proxies` и использует прежний `User-Agent: SSClash`.
+
+Балансировочные Xray-профили разворачиваются в отдельные ноды. В результатах и CSV для сопоставления между запусками указываются адрес сервера, порт, протокол, транспорт, security, профиль, исходный tag и стабильный `connection_id`. Идентификатор не зависит от порядка outbound и его тега; пароли, UUID и ключи в отчёт не записываются. Mihomo использует аналогичную идентификацию.
 
 После получения подписки выводится безопасная сводка: HTTP status, Content-Type, размер, распознанный формат, корневой JSON-тип, число конфигураций и outbound. Ошибки парсинга показывают причину и позицию, но не печатают URL, тело, UUID, HWID или ключи. Сложные и нестандартные share URI всё равно следует сверить с настоящим клиентом Xray перед использованием результатов.
 
@@ -58,4 +60,4 @@ python3 -m py_compile speedtest.py
 bash -n run.sh mihomo.sh xray.sh
 ```
 
-До выпуска нужно проверить XRAY_JSON/XRAY_BASE64 и Mihomo-ответы на настоящих подписках FastConnect, включая RU-ноды, лимит HWID, переключение outbound, timeout и фактическую изоляцию трафика. Production-настройки Remnawave этой утилитой не меняются.
+Финальная проверка v0.4.0 выполнена на реальной подписке FastConnect с Xray-core и Mihomo. Автоматический набор содержит регрессионные проверки форматов подписки, изоляции нод и балансировщиков, постоянства идентификаторов, redaction секретов, CSV, DIRECT и очистки временных ресурсов. Production-настройки Remnawave этой утилитой не меняются.
