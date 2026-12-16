@@ -4,6 +4,8 @@ import pathlib
 import tempfile
 import unittest
 from unittest.mock import patch
+from email.message import Message
+from urllib.error import HTTPError
 import speedtest as s
 
 class SpeedTestTests(unittest.TestCase):
@@ -59,6 +61,38 @@ class SpeedTestTests(unittest.TestCase):
         data=s.parse_subscription(body,"xray")
         self.assertEqual(data["nodes"],["FastConnect DE"])
         self.assertEqual(data["config"]["outbounds"][0]["streamSettings"]["security"],"reality")
+
+    def test_subscription_request_sends_stable_hwid_headers(self):
+        response=unittest.mock.MagicMock()
+        response.__enter__.return_value=response
+        response.read.return_value=b"body"
+        response.headers=Message()
+        with patch.object(s.OPENER,"open",return_value=response) as opened:
+            raw,_=s.fetch_subscription("https://example.invalid/sub","xray","fc-0123456789ABCDEFGHIJKLMN")
+        self.assertEqual(raw,b"body")
+        headers=opened.call_args.args[0].header_items()
+        self.assertIn(("X-hwid","fc-0123456789ABCDEFGHIJKLMN"),headers)
+        self.assertTrue(any(name.lower()=="x-device-os" and value=="Linux" for name,value in headers))
+
+    def test_device_limit_error_does_not_echo_subscription_url(self):
+        headers=Message(); headers["x-hwid-max-devices-reached"]="true"
+        error=HTTPError("https://secret.invalid/user-secret","404","not found",headers,None)
+        with patch.object(s.OPENER,"open",side_effect=error):
+            with self.assertRaisesRegex(ValueError,"достигнут лимит HWID") as caught:
+                s.fetch_subscription("https://secret.invalid/user-secret","xray","fc-0123456789ABCDEFGHIJKLMN")
+        self.assertNotIn("secret.invalid",str(caught.exception))
+
+    def test_mihomo_subscription_yaml(self):
+        data=s.parse_subscription(b"proxies:\n  - name: node-1\n    type: vless\n    server: example.org\n    port: 443\n  - name: choose\n    type: url-test\n    proxies: [node-1]\n","mihomo")
+        self.assertEqual([x["name"] for x in data],["node-1"])
+
+    def test_menu_can_select_mihomo(self):
+        a=argparse.Namespace(**s.DEFAULTS,output=None,proxy_port=17890,api_port=19090,no_baseline=False,mihomo=None)
+        with patch("builtins.input",side_effect=["1","2","0"]), patch("getpass.getpass",return_value="https://example.invalid/sub"), patch("sys.stdin.isatty",return_value=True), patch.object(s,"load_nodes",return_value=([{"name":"node-1","type":"vless"}],{})) as load, patch.object(s,"benchmark") as run:
+            s.menu(a)
+        self.assertEqual(load.call_args.args[0],"mihomo")
+        self.assertEqual(run.call_args.args[0].core,"mihomo")
+        self.assertEqual(run.call_args.args[1][0]["name"],"node-1")
 
     def test_incomplete_download_is_not_speed(self):
         a=argparse.Namespace(download_mb=10,upload_mb=20,timeout=10,proxy_port=17890)

@@ -76,6 +76,7 @@ def fetch_subscription(url, core="mihomo", hwid=None, user_agent=None):
             response_headers={k.lower():v for k,v in r.headers.items()}
     except urllib.error.HTTPError as e:
         flags={k.lower():v for k,v in e.headers.items()} if e.headers else {}
+        e.close()
         if flags.get("x-hwid-max-devices-reached")=="true" or flags.get("x-hwid-limit")=="true":
             raise ValueError("Remnawave сообщил: достигнут лимит HWID устройств") from None
         if flags.get("x-hwid-not-supported")=="true":
