@@ -102,6 +102,18 @@ class SpeedTestTests(unittest.TestCase):
         self.assertIsNone(value)
         self.assertIn("partial_transfer",error)
 
+    def test_cloudflare_token_is_not_in_argv_or_child_environment(self):
+        a=argparse.Namespace(download_mb=1,upload_mb=1,timeout=10,proxy_port=17890)
+        result=type("R",(),{"returncode":0,"stdout":"200 1000000 0 1234 0 0.1","stderr":""})()
+        with patch.dict("os.environ",{"CLOUDFLARE_SPEEDTEST_TOKEN":"opaque-token"}), patch.object(s.subprocess,"run",return_value=result) as run:
+            value,_,error=s.bench(a,False,False,"/tmp/no-upload")
+        args=run.call_args.args[0]
+        self.assertIsNotNone(value)
+        self.assertEqual(error,"")
+        self.assertNotIn("opaque-token",str(args))
+        self.assertNotIn("opaque-token",str(run.call_args.kwargs["env"]))
+        self.assertIn("opaque-token",run.call_args.kwargs["input"])
+
     def test_error_classification(self):
         self.assertEqual(s.error_type("curl=28, HTTP=100",True),"timeout_with_interim_http_response")
         self.assertEqual(s.error_type("curl=56"),"receive_or_connection_error")

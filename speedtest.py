@@ -25,7 +25,7 @@ import uuid
 from datetime import datetime, timezone
 
 VERSION = "0.4.0-dev"
-CLEAN_ENV = {k:v for k,v in os.environ.items() if k.lower() not in ("http_proxy","https_proxy","all_proxy","no_proxy")}
+CLEAN_ENV = {k:v for k,v in os.environ.items() if k.lower() not in ("http_proxy","https_proxy","all_proxy","no_proxy","cloudflare_speedtest_token")}
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 DEFAULTS = dict(rounds=3, download_mb=50, upload_mb=50, timeout=30)
 HOST = re.sub(r"[^a-zA-Z0-9._-]", "_", socket.gethostname())
@@ -283,10 +283,18 @@ def error_type(error, upload=False):
 def bench(a, proxy, upload, payload):
     target=f'https://speed.cloudflare.com/__up?bytes={a.upload_mb*1000000}' if upload else f'https://speed.cloudflare.com/__down?bytes={a.download_mb*1000000}&nonce={secrets.token_hex(6)}'
     cmd=['curl','-q','--silent','--show-error','--fail','--connect-timeout','5','--max-time',str(a.timeout),'--output',os.devnull,'--write-out','%{http_code} %{size_download} %{size_upload} %{speed_download} %{speed_upload} %{time_starttransfer}']
+    token=os.getenv("CLOUDFLARE_SPEEDTEST_TOKEN")
+    curl_config=None
+    if token:
+        if any(c in token for c in "\r\n\0\""):
+            return None,None,"invalid_cloudflare_token_format"
+        # Feed secrets over stdin, never through argv or reports.
+        cmd += ["--config","-"]
+        curl_config=f'header = "Authorization: Bearer {token}"\n'
     if proxy: cmd+=['--proxy',f'socks5h://127.0.0.1:{a.proxy_port}','--noproxy','']
     else: cmd+=['--noproxy','*']
     if upload: cmd+=['--header','Content-Type: application/octet-stream','--data-binary','@'+payload]
-    r=subprocess.run(cmd+[target],capture_output=True,text=True,env=CLEAN_ENV)
+    r=subprocess.run(cmd+[target],capture_output=True,text=True,input=curl_config,env=CLEAN_ENV)
     try:
         code,down,up,sd,su,tt=map(float,r.stdout.split()); expected=(a.upload_mb if upload else a.download_mb)*1000000
         actual=up if upload else down
