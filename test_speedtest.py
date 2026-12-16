@@ -27,19 +27,46 @@ class SpeedTestTests(unittest.TestCase):
             self.assertEqual(len(rows),1)
             self.assertEqual(rows[0]["download_mbps"],100.0)
             with output.open(encoding="utf-8-sig") as f:
-                self.assertEqual(next(csv.DictReader(f))["node"],"DIRECT baseline")
+                self.assertEqual(next(csv.DictReader(f))["node"],"DIRECT before")
             with output.with_name("result_measurements.csv").open(encoding="utf-8-sig") as f:
                 self.assertEqual(len(list(csv.DictReader(f))),2)
 
     def test_full_menu_uses_defaults(self):
         a=argparse.Namespace(**s.DEFAULTS,output=None,proxy_port=17890,api_port=19090,no_baseline=False,mihomo=None)
         a.rounds=9
-        with patch("builtins.input",side_effect=["","2","0"]), patch.object(s,"load_nodes",return_value=[{"name":"A"}]) as load, patch.object(s,"benchmark") as run:
+        data={"format":"xray-json","config":{"outbounds":[{"protocol":"vless","tag":"A"}]},"nodes":["A"]}
+        with patch("builtins.input",side_effect=["","1","2","1","0"]), patch("getpass.getpass",return_value="https://example.invalid/sub"), patch("sys.stdin.isatty",return_value=True), patch.object(s,"load_nodes",return_value=(data,{})) as load, patch.object(s,"benchmark") as run:
             s.menu(a)
         self.assertEqual(load.call_count,1)
         self.assertEqual(run.call_args_list[0].args[0].rounds,3)
         self.assertEqual(run.call_args_list[1].args[0].rounds,1)
         self.assertIsNone(run.call_args_list[0].args[2])
+
+    def test_device_hwid_is_stable_and_private(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(pathlib.Path,"home",return_value=pathlib.Path(d)):
+            first=s.device_hwid()
+            second=s.device_hwid()
+            self.assertEqual(first,second)
+            self.assertRegex(first,r"^fc-[A-Za-z0-9-]{20,60}$")
+            self.assertEqual((pathlib.Path(d)/".local/share/fastconnect-speedtest/device-id").stat().st_mode & 0o777,0o600)
+
+    def test_xray_json_subscription(self):
+        data=s.parse_subscription(b'{"outbounds":[{"protocol":"vless","tag":"DE"},{"protocol":"freedom","tag":"direct"}]}',"xray")
+        self.assertEqual(data["nodes"],["DE"])
+
+    def test_xray_base64_subscription(self):
+        body=__import__("base64").b64encode(b"vless://11111111-2222-3333-4444-555555555555@example.org:443?security=reality&sni=example.com&pbk=key&sid=abc&type=tcp#FastConnect%20DE")
+        data=s.parse_subscription(body,"xray")
+        self.assertEqual(data["nodes"],["FastConnect DE"])
+        self.assertEqual(data["config"]["outbounds"][0]["streamSettings"]["security"],"reality")
+
+    def test_incomplete_download_is_not_speed(self):
+        a=argparse.Namespace(download_mb=10,upload_mb=20,timeout=10,proxy_port=17890)
+        result=type("R",(),{"returncode":0,"stdout":"200 1000000 0 1234 0 0.1","stderr":""})()
+        with patch.object(s.subprocess,"run",return_value=result):
+            value,_,error=s.bench(a,False,False,"/tmp/no-upload")
+        self.assertIsNone(value)
+        self.assertIn("partial_transfer",error)
 
     def test_error_classification(self):
         self.assertEqual(s.error_type("curl=28, HTTP=100",True),"timeout_with_interim_http_response")

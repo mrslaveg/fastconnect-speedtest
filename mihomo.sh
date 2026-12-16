@@ -11,7 +11,10 @@ case "$(uname -m)" in
 esac
 [[ "$(uname -s)" == Linux ]] || { echo "Требуется Linux" >&2; exit 1; }
 fetch() { curl -q --proto '=https' --proto-redir '=https' -fLSs --retry 2 --connect-timeout 10 --max-time 180 "$1" -o "$2"; }
-fetch https://api.github.com/repos/MetaCubeX/mihomo/releases/latest "$work/release.json"
+version=${2:-latest}
+if [[ "$version" == latest ]]; then release_url=https://api.github.com/repos/MetaCubeX/mihomo/releases/latest
+else [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Некорректная версия Mihomo" >&2; exit 1; }; release_url="https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/$version"; fi
+fetch "$release_url" "$work/release.json"
 python3 - "$work/release.json" "$arch" > "$work/asset" <<'PY'
 import json, sys, re
 with open(sys.argv[1]) as f:
